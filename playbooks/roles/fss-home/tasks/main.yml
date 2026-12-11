@@ -4,21 +4,34 @@
     path: "{{ fss_home_marker_path }}"
   register: fss_home_marker
 
-- name: Skip FSS home initialization when it is already complete
-  ansible.builtin.debug:
-    msg: "FSS home initialization is already complete; skipping synchronization."
-  when: fss_home_marker.stat.exists
-
 - name: Initialize FSS home
+  vars:
+    fss_home_directory: "{{ tmp_home }}{{ fss_home_subdirectory }}/{{ cluster_admin_user }}"
   when: not fss_home_marker.stat.exists
   block:
-    - ansible.builtin.include_tasks: el.yml
-      when: ansible_facts['os_family'] == 'RedHat'
-    - ansible.builtin.include_tasks: ubuntu.yml
-      when: ansible_facts['os_family'] == 'Debian'
-
-    - name: Mark FSS home initialization complete
+    - name: Create HOME subdirectory in the parent NFS export
       ansible.builtin.file:
-        path: "{{ fss_home_marker_path }}"
-        state: touch
-        mode: "0644"
+        path: "{{ tmp_home }}{{ fss_home_subdirectory }}"
+        state: directory
+        mode: "0755"
+      when: fss_home_subdirectory | length > 0
+
+    - name: Ensure the administrator HOME directory exists
+      ansible.builtin.file:
+        path: "{{ fss_home_directory }}"
+        state: directory
+        owner: "{{ cluster_admin_user }}"
+        group: "{{ cluster_admin_user }}"
+        mode: "0700"
+
+- name: Unmount the temporary HOME mount
+  ansible.posix.mount:
+    path: "{{ tmp_home }}"
+    state: absent
+
+- name: Mark FSS home initialization complete
+  ansible.builtin.file:
+    path: "{{ fss_home_marker_path }}"
+    state: touch
+    mode: "0644"
+  when: not fss_home_marker.stat.exists

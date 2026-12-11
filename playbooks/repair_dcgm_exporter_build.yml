@@ -1,0 +1,6 @@
+---
+# Use the same pairing and service flow, but compile the selected release on request.
+- name: Repair DCGM Exporter from source
+  ansible.builtin.import_playbook: repair_dcgm_exporter.yml
+  vars:
+    dcgm_exporter_install_method: build

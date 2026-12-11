@@ -34,7 +34,7 @@
   changed_when: false
   when:
     - ansible_facts['distribution'] == 'OracleLinux'
-    - ansible_facts['distribution_major_version'] in ['8', '9']
+    - ansible_facts['distribution_major_version'] == '9'
 
 - name: Record Lustre client installation status and version
   ansible.builtin.set_fact:
@@ -67,14 +67,14 @@
   when:
     - lustre_client_action == 'build'
     - ansible_facts['distribution'] == 'OracleLinux'
-    - ansible_facts['distribution_major_version'] in ['8', '9']
+    - ansible_facts['distribution_major_version'] == '9'
 
 - name: Deploy Lustre client on Oracle Linux
   ansible.builtin.include_tasks: el.yml
   when:
     - lustre_client_action == 'deployment'
     - ansible_facts['distribution'] == 'OracleLinux'
-    - ansible_facts['distribution_major_version'] in ['8', '9']
+    - ansible_facts['distribution_major_version'] == '9'
 
 - name: Build Lustre client on Ubuntu
   ansible.builtin.include_tasks:

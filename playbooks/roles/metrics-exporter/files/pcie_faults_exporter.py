@@ -4,8 +4,7 @@ import os
 import re
 import time
 import pyudev
-import subprocess
-import shutil
+from pathlib import Path
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -63,39 +62,23 @@ def get_pci_addresses(subsystem):
     return devices
 
 def get_gpu_pci_addresses():
+    """Discover NVIDIA display/3D PCI functions without opening the GPU driver."""
     devices = {}
-    # Check if nvidia-smi exists before trying to use it
-    if not shutil.which('nvidia-smi'):
-        logger.info("nvidia-smi not found - assuming non-NVIDIA system, skipping GPU metrics")
-        return devices    
-    try:
-        out = subprocess.check_output([
-            "nvidia-smi",
-            "--query-gpu=pci.bus_id",
-            "--format=csv,noheader,nounits"
-        ], stderr=subprocess.DEVNULL).decode().strip()
-        
-        bus_ids = [line.strip() for line in out.splitlines() if line.strip()]
-        
-        for gpu_index, bus_id in enumerate(bus_ids):
-            normalized_bus_id = bus_id.lower()
-            if normalized_bus_id.startswith('0000:'):
-                normalized_bus_id = normalized_bus_id[5:]
-            else:
-                normalized_bus_id = normalized_bus_id[4:]
-            
-            device_sys_path = f"/sys/bus/pci/devices/{normalized_bus_id}"
-            gpu_device_name = f"nvidia{gpu_index}"
-            devices[gpu_device_name] = {
-                'pcie_addr': normalized_bus_id, 
-                'pcie_path': device_sys_path, 
-                'path_len': len(device_sys_path.split('/'))
+    for device in sorted(Path("/sys/bus/pci/devices").glob("*")):
+        try:
+            vendor = (device / "vendor").read_text().strip()
+            pci_class = int((device / "class").read_text().strip(), 16)
+            if vendor != "0x10de" or pci_class >> 16 != 0x03:
+                continue
+            # Keep the full PCI domain, including Grace's nonzero domains.
+            # PCI BDF is stable; sysfs order is not NVIDIA's device-index order.
+            devices[device.name] = {
+                "pcie_addr": device.name,
+                "pcie_path": str(device),
+                "path_len": len(str(device).split("/")),
             }
-    except subprocess.CalledProcessError:
-        logger.info("nvidia-smi failed or no NVIDIA GPUs found")
-    except Exception as e:
-        logger.info(f"Error getting GPU PCI addresses: {e}")
-    
+        except (OSError, ValueError) as error:
+            logger.warning("Cannot identify PCI device %s: %s", device, error)
     return devices
 
 def collect_pcie_metrics(hostname, device_mapping, device_type):

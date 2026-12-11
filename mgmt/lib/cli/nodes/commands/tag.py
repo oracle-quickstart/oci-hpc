@@ -8,5 +8,9 @@ from lib.ociwrap import run_tag
 @click.pass_context
 def tag(ctx, nodes):
     """Tag nodes as unhealthy."""
+    failed = []
     for node in nodes:
-        run_tag(node)
+        if not run_tag(node):
+            failed.append(node.hostname)
+    if failed:
+        raise click.ClickException(f"Host-status tagging failed for: {', '.join(failed)}")

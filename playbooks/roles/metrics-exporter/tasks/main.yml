@@ -1,21 +1,4 @@
 ---
-- name: Ensure dcgm-exporter release metadata directory exists
-  ansible.builtin.file:
-    path: "{{ dcgm_release_cache_path | dirname }}"
-    state: directory
-    mode: "0755"
-  delegate_to: localhost
-  run_once: true
-
-- name: Ensure dcgm-exporter cache directories exist
-  ansible.builtin.file:
-    path: "{{ metrics_exporter_shared_path }}/dcgm-exporter/{{ item }}"
-    state: directory
-    mode: "0755"
-  loop: "{{ metrics_exporter_target_architectures }}"
-  delegate_to: localhost
-  run_once: true
-
 - name: Ensure nccl inspector cache directory exists
   ansible.builtin.file:
     path: "{{ nccl_inspector_cache_dir }}"
@@ -38,8 +21,44 @@
     - groups['controller'] | default([]) | length > 0
     - inventory_hostname == (groups['controller'] | first)
 
-- ansible.builtin.include_tasks: dcgm_exporter.yml
+# Normal node setup continues if exporter setup fails; repair calls the tasks directly.
+- name: Configure DCGM Exporter on NVIDIA GPU compute nodes
   when: compute_node|bool and 'GPU' in shape and not 'BM.GPU.MI' in shape
+  block:
+    - name: Clear previous DCGM Exporter setup failure
+      ansible.builtin.set_fact:
+        dcgm_exporter_setup_failed: false
+
+    - name: Install the exporter paired with the node's DCGM version
+      ansible.builtin.include_tasks: dcgm_exporter.yml
+  rescue:
+    - name: Record DCGM Exporter setup failure
+      ansible.builtin.set_fact:
+        dcgm_exporter_setup_failed: true
+
+    - name: Warn that DCGM Exporter needs repair
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: DCGM Exporter setup failed at {{ ansible_failed_task.name | default('unknown task') }}.
+          The node will continue configuring; run repair_dcgm_exporter after investigating the failure.
+
+    - name: Inspect exporter services after failure
+      ansible.builtin.service_facts:
+      failed_when: false
+
+    - name: Stop an exporter with a proven DCGM mismatch after failure
+      become: true
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - dcgm-exporter
+        - nvidia-dcgm-exporter
+      when:
+        - dcgm_version | default('') is match('^[0-9]+\\.[0-9]+\\.[0-9]+$')
+        - dcgm_exporter_known_mismatch | default(false) | bool
+        - "(item ~ '.service') in (ansible_facts.services | default({}))"
+      failed_when: false
 
 - ansible.builtin.include_tasks: rdma_exporter.yml
   when: compute_node|bool and rdma_enabled|bool
@@ -49,6 +68,12 @@
 
 - ansible.builtin.include_tasks: custom_metrics.yml
   when: compute_node|bool and rdma_enabled|bool
+
+# Publish only after custom_metrics has removed the legacy file containing the
+# same metric, otherwise node exporter would expose duplicate samples on upgrade.
+- name: Publish expected NVIDIA GPU inventory without querying the driver
+  ansible.builtin.include_tasks: gpu_inventory.yml
+  when: compute_node | bool and 'GPU' in shape and 'BM.GPU.MI' not in shape
 
 - name: Install Slurm job monitoring exporter
   ansible.builtin.include_tasks: nvml_exporter.yml

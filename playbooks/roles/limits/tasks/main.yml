@@ -1,9 +1,3 @@
 ---
-- ansible.builtin.include_tasks: common.yml
-  when: ansible_facts['os_family'] == 'RedHat'
-
-- ansible.builtin.include_tasks: common.yml
-  when: ansible_facts['distribution'] == 'Ubuntu'
-
-- ansible.builtin.include_tasks: common.yml
-  when: ansible_facts['distribution'] == 'Debian'
+- name: Apply HPC resource limits
+  ansible.builtin.include_tasks: common.yml

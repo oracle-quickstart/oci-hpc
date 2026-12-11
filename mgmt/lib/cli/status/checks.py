@@ -40,7 +40,8 @@ INVENTORY_VARS = (
     "slurm_federation",
     "add_nfs",
     "shared_home",
-    "nfs_source_IP",
+    "home_source_host",
+    "nfs_source_host",
     "slurm_backup_hostname",
     "queue_ocid",
 )
@@ -425,4 +426,3 @@ def check_backup_controller(host, slurm_enabled, ldap_enabled):
             Check(f"{prefix}{unit}", Status.OK if state == "active" else Status.FAIL, state or "no output")
         )
     return checks
-

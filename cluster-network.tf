@@ -21,6 +21,14 @@ resource "oci_core_cluster_network" "cluster_network" {
     create = local.timeout_ip
   }
   display_name = local.cluster_name
+
+  lifecycle {
+    # mgmt owns scaling and the attached instance configuration after creation.
+    ignore_changes = [
+      instance_pools[0].size,
+      instance_pools[0].instance_configuration_id,
+    ]
+  }
 }
 
 
@@ -40,4 +48,9 @@ resource "oci_core_compute_gpu_memory_cluster" "compute_gpu_memory_cluster" {
   display_name         = "${local.cluster_name}-fabric1"
   gpu_memory_fabric_id = var.memory_fabric_id
   size                 = var.node_count
+
+  lifecycle {
+    # mgmt owns scaling and the attached instance configuration after creation.
+    ignore_changes = [size, instance_configuration_id]
+  }
 }

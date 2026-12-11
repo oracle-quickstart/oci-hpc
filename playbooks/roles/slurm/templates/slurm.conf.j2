@@ -36,6 +36,7 @@ AccountingStorageHost={{ ip_slurmdbd if slurm_federation | bool else controller_
 AccountingStorageBackupHost={{ slurm_backup_hostname }}
 {% endif %}
 AccountingStorageType=accounting_storage/slurmdbd
+AccountingStorageTRES=gres/gpu
 AccountingStoreFlags=job_comment
 ClusterName={{ cluster_name }}
 JobAcctGatherFrequency=30
@@ -63,7 +64,6 @@ PreemptType=preempt/partition_prio
 PreemptExemptTime=-1
 {% endif %}
 {% if sacct_limits|bool %}
-AccountingStorageTRES=gres/gpu
 AccountingStorageEnforce=limits,associations,qos,safe
 JobCompType=jobcomp/none
 TrackWckey=no

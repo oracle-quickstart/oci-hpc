@@ -166,30 +166,28 @@ resource "null_resource" "validate_usernames" {
   }
 }
 
-# Validate that Gov/Defense deployments do not point to public OCIR
-resource "null_resource" "validate_gov_cloud_registry_choice" {
-  lifecycle {
-    precondition {
-      condition     = !(var.is_gov_cloud && var.use_OCI_generated_container)
-      error_message = "In Gov/Defense regions (is_gov_cloud = true), disable 'Point to an existing public OCIR' (use_OCI_generated_container must be false)."
-    }
-  }
-}
-
 # Validate that FSS is created/re-used when using FSS for /home
 resource "null_resource" "validate_fss" {
   lifecycle {
     precondition {
-      condition     = !(!var.add_nfs && var.shared_home == "fss")
-      error_message = "When using FSS for /home, you must create a new FSS or use an existing one."
+      condition     = var.shared_home != "fss" || var.add_nfs || var.home_fss_id != ""
+      error_message = "When using FSS for /home, set home_fss_id or configure File Storage with add_nfs."
+    }
+    precondition {
+      condition     = var.home_fss_id == "" || var.shared_home == "fss"
+      error_message = "home_fss_id requires shared_home to be 'fss'."
+    }
+    precondition {
+      condition     = var.shared_home != "fss" || !var.add_nfs || trimsuffix(var.nfs_target_path, "/") != "/home"
+      error_message = "nfs_target_path must not be /home when shared_home is 'fss'; configure HOME separately."
     }
     precondition {
       condition     = !local.invalid_shared_fss_mount_target_ad
       error_message = "When mount_target_count is 0 and the optional FSS reuses the /config mount target, the optional FSS Availability Domain must match the cluster Availability Domain."
     }
     precondition {
-      condition     = !var.add_nfs || var.create_fss == "new" || trimspace(var.nfs_source_IP) != ""
-      error_message = "When add_nfs is true and create_fss is not 'new', nfs_source_IP must be set."
+      condition     = !var.add_nfs || var.create_fss == "new" || trimspace(var.nfs_source_host) != ""
+      error_message = "When add_nfs is true and create_fss is not 'new', nfs_source_host must be set."
     }
   }
 }

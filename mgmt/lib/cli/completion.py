@@ -22,7 +22,6 @@ from lib.ociwrap import get_memory_fabrics, list_custom_images
 
 NODE_IDENTIFIER_FIELDS = ("hostname", "ip_address", "serial", "ocid", "oci_name")
 NODE_FIELD_ALIASES = ("healthcheck_recommendation",)
-COLUMN_SPECIAL_VALUES = ("ALL", "DEFAULT", "SIMPLE", "HC", "LIST")
 COMPLETION_CACHE_PATH = Path(tempfile.gettempdir()) / "mgmt_completion_cache.json"
 COMPLETION_CACHE_TTL_SECONDS = 10
 NODE_FIELD_FALLBACK_VALUES = {
@@ -270,30 +269,6 @@ def complete_node_fields(ctx, param, incomplete):
         _lookup,
         incomplete,
     )
-
-
-def complete_display_columns(ctx, param, incomplete):
-    def _values():
-        return list(COLUMN_SPECIAL_VALUES) + db.list_columns() + ["assessment"]
-
-    prefix = ""
-    current = incomplete
-    if "," in incomplete:
-        prefix, current = incomplete.rsplit(",", 1)
-
-    operator = ""
-    if current.startswith(("+", "-")):
-        operator = current[0]
-        current = current[1:]
-
-    items = []
-    for value in _normalize_values(_values()):
-        candidate = f"{operator}{value}"
-        if current and not value.startswith(current):
-            continue
-        full_value = f"{prefix},{candidate}" if prefix else candidate
-        items.append(CompletionItem(full_value))
-    return items
 
 
 def complete_configurations_all(ctx, param, incomplete):

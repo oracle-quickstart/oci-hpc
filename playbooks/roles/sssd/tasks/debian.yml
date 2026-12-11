@@ -1,8 +1,7 @@
 ---
 - name: Install sssd
   vars:
-    package_name:
-      - sssd
+    package_name: "{{ ansible_facts['oci_versions'].sssd.packages }}"
     package_state: present
   include_role:
     name: safe_yum
@@ -12,8 +11,8 @@
     src: "sssd.conf.j2"
     dest: "/etc/sssd/sssd.conf"
     owner: "root"
-    group: "root"
-    mode: "0600"
+    group: "{{ 'sssd' if ansible_facts['distribution_version'] == '26.04' else 'root' }}"
+    mode: "{{ '0640' if ansible_facts['distribution_version'] == '26.04' else '0600' }}"
   notify: Restart sssd
   when: not pam | bool
 
@@ -22,20 +21,56 @@
     src: "sssd_ubuntu.conf.j2"
     dest: "/etc/sssd/sssd.conf"
     owner: "root"
-    group: "root"
-    mode: "0600"
+    group: "{{ 'sssd' if ansible_facts['distribution_version'] == '26.04' else 'root' }}"
+    mode: "{{ '0640' if ansible_facts['distribution_version'] == '26.04' else '0600' }}"
   notify: Restart sssd
   when: pam | bool
 
 - name: Copy CA certificate
   copy:
-    src: "/config/key/cluster-ca.crt"
+    src: "/config/etc/keys/cluster-ca.crt"
     dest: /etc/ssl/certs/cluster-ca.crt
 
 - name: Adjust OpenLDAP client TLS configuration
   lineinfile:
     path: "/etc/ldap/ldap.conf"
     line: "TLS_CACERT   /etc/ssl/certs/cluster-ca.crt"
+
+- name: Use SSSD consistently on Ubuntu 26.04
+  when: ansible_facts['distribution_version'] == '26.04'
+  block:
+    - name: Back up PAM configuration before SSSD migration
+      ansible.builtin.command:
+        argv:
+          - cp
+          - -a
+          - /etc/pam.d
+          - /etc/pam.d.oci-hpc-pre-sssd
+        creates: /etc/pam.d.oci-hpc-pre-sssd
+
+    - name: Read current PAM password configuration
+      ansible.builtin.slurp:
+        src: /etc/pam.d/common-password
+      register: sssd_common_password
+
+    - name: Restore Unix and SSSD PAM profiles
+      ansible.builtin.command:
+        argv:
+          - pam-auth-update
+          - --force
+          - --enable
+          - unix
+          - --enable
+          - sss
+          - --disable
+          - ldap
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      when: >-
+        'pam_ldap.so' in (sssd_common_password.content | b64decode)
+        or 'pam_sss.so' not in (sssd_common_password.content | b64decode)
+        or 'pam_unix.so' not in (sssd_common_password.content | b64decode)
+      changed_when: true
 
 - name: Fix common-auth
   lineinfile:
@@ -49,17 +84,27 @@
     state: present
     line: "session required    pam_mkhomedir.so skel=/etc/skel umask=0022"
 
+- name: Skip PAM home creation when shared home is unmounted
+  ansible.builtin.lineinfile:
+    path: /etc/pam.d/common-session
+    insertbefore: '^session required    pam_mkhomedir[.]so skel=/etc/skel umask=0022$'
+    line: >-
+      session [success=ignore ignore=ignore default=1] pam_exec.so quiet type=open_session
+      /usr/bin/findmnt -k -C -n -M /home -t nfs,nfs4
+  when: protected_shared_home | default(false) | bool
+
 - name: Fix common-password
   replace:
     path: /etc/pam.d/common-password
     backup: true
     regexp: "^.*use_authtok.*$"
     replace: "password [success=1 user_unknown=ignore default=die] pam_ldap.so try_first_pass"
+  when: ansible_facts['distribution_version'] != '26.04'
 
 - name: Install the openldap and required Packages for Ubuntu
   vars:
     package_name: "{{ openldap_packages }}"
-    package_state: present
+    package_state: latest
     package_cache: true
   include_role:
     name: safe_yum

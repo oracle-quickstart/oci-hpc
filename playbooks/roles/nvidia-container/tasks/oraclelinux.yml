@@ -8,21 +8,6 @@
     owner: root
     group: root
     force: true
-  environment:
-    REQUESTS_CA_BUNDLE: /etc/pki/tls/certs/ca-bundle.crt
-    SSL_CERT_FILE: /etc/pki/tls/certs/ca-bundle.crt
-  when: ansible_facts['distribution_major_version'] | int == 8
-
-- name: Download nvidia-container-toolkit.repo.
-  become: true
-  ansible.builtin.get_url:
-    url: "{{ ansible_facts['oci_versions'].nvidia_container.repo }}"
-    dest: "/etc/yum.repos.d/nvidia-toolkit-demo.repo"
-    mode: "0644"
-    owner: root
-    group: root
-    force: true
-  when: ansible_facts['distribution_major_version'] | int != 8
 
 - name: Clean DNF caches
   become: true

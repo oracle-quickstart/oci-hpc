@@ -48,22 +48,30 @@ class MySQLAdapter:
         """Connect to a MySQL database provisioned by Ansible."""
         try:
             import mysql.connector
-            self._mysql_connector = mysql.connector
-
-            self.conn = mysql.connector.connect(**self.config)
-            logger.info(f"Connected to MySQL: {self.config['host']}:{self.config['port']}/{self.config['database']}")
         except ImportError:
             raise ImportError("mysql-connector-python required. Install: pip install mysql-connector-python")
-        self.validate_schema()
+        self.close()
+        self._mysql_connector = mysql.connector
+        try:
+            self.conn = self._mysql_connector.connect(**self.config)
+            self.validate_schema()
+        except Exception:
+            self.close()
+            self._mysql_connector = None
+            raise
+        logger.info(f"Connected to MySQL: {self.config['host']}:{self.config['port']}/{self.config['database']}")
         return self
 
     def _ensure_connected(self) -> None:
         """Ensure database connection is alive, reconnect if needed."""
+        if self._mysql_connector is None:
+            self.connect()
+            return
         try:
             if self.conn is None or not self.conn.is_connected():
-                logger.info("MySQL connection lost, reconnecting...")
+                logger.debug("Opening MySQL connection for database work")
                 self.conn = self._mysql_connector.connect(**self.config)
-                logger.info("MySQL reconnected successfully")
+                logger.debug("MySQL connection opened")
         except Exception as e:
             logger.error(f"Failed to reconnect to MySQL: {e}")
             raise
@@ -72,29 +80,43 @@ class MySQLAdapter:
         """Execute a single query with auto-reconnect."""
         self._ensure_connected()
         cursor = self.conn.cursor(dictionary=True)
-        cursor.execute(query, params or ())
+        try:
+            cursor.execute(query, params or ())
+        except Exception:
+            cursor.close()
+            raise
         return cursor
 
     def executemany(self, query: str, params_list: List[Tuple]) -> Any:
         """Execute a query with multiple parameter sets."""
         self._ensure_connected()
         cursor = self.conn.cursor(dictionary=True)
-        cursor.executemany(query, params_list)
+        try:
+            cursor.executemany(query, params_list)
+        except Exception:
+            cursor.close()
+            raise
         return cursor
 
     def fetchall(self, query: str, params: Optional[Tuple] = None) -> List[Dict]:
         """Execute query and fetch all results."""
         self._ensure_connected()
         cursor = self.conn.cursor(dictionary=True)
-        cursor.execute(query, params or ())
-        return cursor.fetchall()
+        try:
+            cursor.execute(query, params or ())
+            return cursor.fetchall()
+        finally:
+            cursor.close()
 
     def fetchone(self, query: str, params: Optional[Tuple] = None) -> Optional[Dict]:
         """Execute query and fetch one result."""
         self._ensure_connected()
-        cursor = self.conn.cursor(dictionary=True)
-        cursor.execute(query, params or ())
-        return cursor.fetchone()
+        cursor = self.conn.cursor(dictionary=True, buffered=True)
+        try:
+            cursor.execute(query, params or ())
+            return cursor.fetchone()
+        finally:
+            cursor.close()
 
     def close(self) -> None:
         """Close database connection."""

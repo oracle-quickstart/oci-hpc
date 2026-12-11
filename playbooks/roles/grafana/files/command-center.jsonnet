@@ -52,12 +52,12 @@ g.dashboard.new('Command Center')
     ),
     statPanel(
       'Total GPUs',
-      'sum(gpu_expected_count{cluster_name=~"$cluster_name"}) or sum(amd_gpu_nodes_total{cluster_name=~"$cluster_name"})',
+      'sum(node_gpu_expected_count{cluster_name=~"$cluster_name"}) or sum(amd_gpu_nodes_total{cluster_name=~"$cluster_name"})',
       {w:4, h:4, x:12, y:0}
     ),    
     statPanel(
-      'Healthy GPUs',
-      'sum(gpu_available_count{cluster_name=~"$cluster_name"}) or sum(amd_gpu_nodes_total{cluster_name=~"$cluster_name"})',
+      'Detected GPUs',
+      'sum(node_gpu_detected_count{cluster_name=~"$cluster_name"}) or sum(amd_gpu_nodes_total{cluster_name=~"$cluster_name"})',
       {w:4, h:4, x:16, y:0}
     ),
     statPanel(

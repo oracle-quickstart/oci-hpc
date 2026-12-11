@@ -16,7 +16,7 @@
 - name: Manage RedHat-family rsyslog logrotate policy
   ansible.builtin.template:
     src: rsyslog-redhat.j2
-    dest: "/etc/logrotate.d/{{ 'syslog' if ansible_facts['distribution_major_version'] == '8' else 'rsyslog' }}"
+    dest: "/etc/logrotate.d/rsyslog"
     owner: root
     group: root
     mode: '0644'

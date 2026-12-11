@@ -74,11 +74,21 @@
   hosts: localhost
   become: true
   tasks:
+    - name: Select protected shared home on Ubuntu 26
+      ansible.builtin.set_fact:
+        protected_shared_home: >-
+          {{
+            ansible_facts['distribution'] == 'Ubuntu'
+            and ansible_facts['distribution_major_version'] == '26'
+            and shared_home in ['nfs', 'fss']
+          }}
+
     - name: Configure shared home directories via NFS
       ansible.builtin.include_role:
         name: nfs-client
       vars:
         local_path: "/home"
+        nfs_client_protected_home: "{{ protected_shared_home }}"
         export_host: "{{ controller_hostname }}"
         export_path: "/home"
         options: "defaults,noatime,bg,timeo=100,ac,actimeo=120,nocto,rsize=1048576,wsize=1048576,nolock,local_lock={{ lock }},mountproto=tcp,sec=sys,_netdev"
@@ -89,8 +99,9 @@
         name: nfs-client
       vars:
         local_path: "/home"
-        export_host: "{{ nfs_source_IP }}"
-        export_path: "{% if create_fss == 'new' %}/home{% else %}{{ nfs_source_path }}/home{% endif %}"
+        nfs_client_protected_home: "{{ protected_shared_home }}"
+        export_host: "{{ home_source_host }}"
+        export_path: "{{ home_source_path }}"
         options: ""
         lock: "none"
         nfs_client_marker: "{{ fss_home_marker_path }}"
@@ -100,7 +111,7 @@
         name: nfs-client
       vars:
         local_path: "{{ nfs_target_path }}"
-        export_host: "{{ nfs_source_IP }}"
+        export_host: "{{ nfs_source_host }}"
         export_path: "{{ nfs_source_path }} "
         options: "{{ nfs_options }}"
         lock: "none"

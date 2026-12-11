@@ -20,16 +20,6 @@
     group: "{{ slurm_monitoring_controller_group }}"
     mode: "0755"
 
-- name: Install MySQL connector for controller Slurm monitoring without Ansible pip module
-  become: true
-  ansible.builtin.command:
-    cmd: "{{ slurm_monitoring_controller_venv_path }}/bin/python3 -m pip install mysql-connector-python"
-  register: slurm_monitoring_controller_mysql_connector_install
-  changed_when: "'Successfully installed' in slurm_monitoring_controller_mysql_connector_install.stdout"
-  when: >-
-    slurm_monitoring_controller_job_exporter_enabled | bool
-    or slurm_monitoring_controller_enable_db_compact | bool
-
 - name: Check Slurm JWT token file
   become: true
   ansible.builtin.stat:

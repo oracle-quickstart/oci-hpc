@@ -1,0 +1,19 @@
+[Unit]
+Description=Export retained node lifecycle data to managed MySQL
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/oci-hpc/node-lifecycle/config.json
+
+[Service]
+Type=oneshot
+User=root
+ExecStart={{ venv_path }}/bin/python3 /opt/oci-hpc/node-lifecycle/export.py --config /etc/oci-hpc/node-lifecycle/config.json --sql /opt/oci-hpc/node-lifecycle/node-lifecycle.sql
+TimeoutStartSec=30min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

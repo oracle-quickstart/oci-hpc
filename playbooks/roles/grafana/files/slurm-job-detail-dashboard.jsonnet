@@ -154,6 +154,8 @@ g.dashboard.new('Slurm Job Detail')
       WHERE job_id = ${job_id}
         AND gpu_index >= 0
         AND $__timeFilter(timestamp)
+        AND timestamp >= (SELECT start_time FROM jobs WHERE job_id = ${job_id})
+        AND timestamp <= COALESCE((SELECT end_time FROM jobs WHERE job_id = ${job_id}), NOW())
       ORDER BY timestamp
     |||,
     {w: 12, h: 10, x: 0, y: 3}
@@ -169,6 +171,8 @@ g.dashboard.new('Slurm Job Detail')
       WHERE job_id = ${job_id}
         AND gpu_index >= 0
         AND $__timeFilter(timestamp)
+        AND timestamp >= (SELECT start_time FROM jobs WHERE job_id = ${job_id})
+        AND timestamp <= COALESCE((SELECT end_time FROM jobs WHERE job_id = ${job_id}), NOW())
       ORDER BY timestamp
     |||,
     {w: 12, h: 10, x: 12, y: 3}
@@ -188,6 +192,8 @@ g.dashboard.new('Slurm Job Detail')
       JOIN jobs j ON ju.job_id = j.job_id
       WHERE ju.job_id = ${job_id}
         AND $__timeFilter(ju.timestamp)
+        AND ju.timestamp >= j.start_time
+        AND ju.timestamp <= COALESCE(j.end_time, NOW())
       ORDER BY ju.timestamp
     |||,
     {w: 12, h: 10, x: 0, y: 13}
@@ -198,10 +204,13 @@ g.dashboard.new('Slurm Job Detail')
       SELECT
         timestamp as time,
         hostname as metric,
-        mem_util_percent as value
+        MAX(mem_util_percent) as value
       FROM job_utilization
       WHERE job_id = ${job_id}
         AND $__timeFilter(timestamp)
+        AND timestamp >= (SELECT start_time FROM jobs WHERE job_id = ${job_id})
+        AND timestamp <= COALESCE((SELECT end_time FROM jobs WHERE job_id = ${job_id}), NOW())
+      GROUP BY timestamp, hostname
       ORDER BY timestamp
     |||,
     {w: 12, h: 10, x: 12, y: 13}
@@ -226,7 +235,7 @@ g.dashboard.new('Slurm Job Detail')
         ROUND(MAX(ju.gpu_util), 1) as "Max GPU %",
         ROUND(AVG(ju.gpu_mem_util), 1) as "Avg GPU Mem %",
         ROUND(AVG(ju.cpu_util) / NULLIF(j.num_cpus, 0), 1) as "CPU %",
-        ROUND(AVG(ju.mem_util_percent), 1) as "Mem %",
+        ROUND(AVG(ju.mem_util_percent), 3) as "Mem %",
         COUNT(*) as "Samples",
         CASE MAX(CASE WHEN ju.gpu_vendor IN (1, 2) THEN ju.gpu_vendor END)
           WHEN 1 THEN 'nvidia'
@@ -246,6 +255,8 @@ g.dashboard.new('Slurm Job Detail')
       JOIN jobs j ON ju.job_id = j.job_id
       WHERE ju.job_id = ${job_id}
         AND $__timeFilter(ju.timestamp)
+        AND ju.timestamp >= j.start_time
+        AND ju.timestamp <= COALESCE(j.end_time, NOW())
       GROUP BY ju.hostname, j.num_cpus
       ORDER BY ju.hostname
     |||,

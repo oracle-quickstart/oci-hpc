@@ -23,10 +23,9 @@
     state: present
   when: ansible_facts['os_family'] == "RedHat"
 
-- name: Set Python/UV facts from venv
+- name: Set Python executable from venv
   set_fact:
     python_executable: "{{ venv_path }}/bin/python3"
-    uv_cmd: "{{ (venv_path | regex_replace('/oci$', '')) ~ '/uv' }}"
 
 - name: Verify venv Python exists
   stat:
@@ -110,6 +109,9 @@
   file:
     path: "{{ sdk_output_dir }}"
     state: directory
+    owner: "{{ cluster_admin_user }}"
+    group: "{{ cluster_admin_user }}"
+    recurse: true
   become: true
   delegate_to: 127.0.0.1
   run_once: true
@@ -122,20 +124,21 @@
       -i {{ openapi_download_path }}/{{ slurm_rest_api_spec_filename }}
       -o {{ sdk_output_dir }}/
     chdir: "{{ openapi_download_path }}"
-  become: true
+  become: false
   delegate_to: 127.0.0.1
   run_once: true
 
 - name: Build and install slurm sdk wheel into venv with uv
   ansible.builtin.shell: |
-    {{ uv_cmd }} pip install \
+    /opt/oci-hpc/bin/uv pip install \
       -p {{ python_executable }} \
       --force-reinstall --upgrade {{ sdk_output_dir }}
   args:
     chdir: "{{ sdk_output_dir }}"
   environment:
     UV_PYTHON: "{{ python_executable }}"
-  become: true
+    UV_CACHE_DIR: "{{ uv_cache_path }}"
+  become: false
   delegate_to: 127.0.0.1
   run_once: true
 
@@ -144,7 +147,7 @@
   register: sdk_verify
   changed_when: false
   failed_when: sdk_verify.rc != 0
-  become: true
+  become: false
   delegate_to: 127.0.0.1
   run_once: true
 

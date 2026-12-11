@@ -25,7 +25,7 @@
 
 - name: Copy CA certificate
   copy:
-    src: "/config/key/cluster-ca.crt"
+    src: "/config/etc/keys/cluster-ca.crt"
     dest: /etc/openldap/certs/cluster-ca.crt
 
 - name: Adjust OpenLDAP client TLS configuration

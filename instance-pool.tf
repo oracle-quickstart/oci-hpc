@@ -18,5 +18,9 @@ resource "oci_core_instance_pool" "instance_pool" {
   timeouts {
     create = local.timeout_ip
   }
-}
 
+  lifecycle {
+    # mgmt owns scaling and the attached instance configuration after creation.
+    ignore_changes = [size, instance_configuration_id]
+  }
+}

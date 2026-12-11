@@ -15,7 +15,8 @@
   mysql_db:
     login_user: "{{ mysql_admin_username }}"
     login_password: "{{ mysql_admin_password }}"
-    login_host: "{{ mysql_service_host }}"
+    login_host: "{{ slurm_monitoring_db_host }}"
+    login_port: "{{ slurm_monitoring_db_port | default(3306) }}"
     name: "{{ slurm_monitoring_db_name | default('slurm_jobs') }}"
     state: present
   when: (slurm_monitoring_mysql_backend | default('managed')) == 'managed'
@@ -29,12 +30,16 @@
   when: (slurm_monitoring_mysql_backend | default('managed')) == 'local'
 
 - name: Ensure Slurm monitoring schema exists
+  no_log: true
   vars:
     slurm_monitoring_schema_queries:
       - |
         CREATE TABLE IF NOT EXISTS jobs (
             job_id BIGINT PRIMARY KEY,
-            name VARCHAR(255),
+            display_id VARCHAR(64),
+            accounting_id BIGINT UNSIGNED,
+            aggregated_sample_id BIGINT NOT NULL DEFAULT 0,
+            name TEXT,
             `user` VARCHAR(64),
             account VARCHAR(64),
             account_l1 VARCHAR(64),
@@ -60,11 +65,17 @@
             avg_cpu_util FLOAT,
             avg_mem_util_bytes BIGINT,
             updated_at DATETIME,
+            report_time DATETIME GENERATED ALWAYS AS
+                (COALESCE(end_time, start_time, submit_time, updated_at)) VIRTUAL,
             INDEX idx_jobs_account (account_l1),
             INDEX idx_jobs_account_l2 (account_l1, account_l2),
             INDEX idx_jobs_state (state),
+            INDEX idx_jobs_display (display_id),
             INDEX idx_jobs_user (`user`),
             INDEX idx_jobs_submit (submit_time),
+            INDEX idx_jobs_end (end_time),
+            INDEX idx_jobs_state_end (state, end_time),
+            INDEX idx_jobs_report_time (report_time),
             INDEX idx_jobs_partition (`partition`),
             INDEX idx_jobs_cluster (cluster)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
@@ -83,14 +94,59 @@
             mem_util_percent FLOAT,
             UNIQUE KEY uk_job_util (job_id, timestamp, hostname, gpu_index),
             INDEX idx_job_util_time (timestamp),
-            INDEX idx_job_util_job (job_id)
+            INDEX idx_job_util_job (job_id),
+            INDEX idx_job_util_host_time (hostname, timestamp)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      - |
+        CREATE TABLE IF NOT EXISTS job_accounting_history (
+            accounting_id BIGINT UNSIGNED NOT NULL,
+            display_id VARCHAR(64) NOT NULL,
+            job_id BIGINT NULL,
+            raw_job_id BIGINT NOT NULL,
+            `user` VARCHAR(64),
+            account VARCHAR(64),
+            submit_time DATETIME,
+            start_time DATETIME,
+            end_time DATETIME,
+            state VARCHAR(32),
+            exit_code VARCHAR(16),
+            PRIMARY KEY (accounting_id, display_id),
+            INDEX idx_job_history_job (job_id, submit_time),
+            INDEX idx_job_history_end (end_time),
+            INDEX idx_job_history_display (display_id, raw_job_id, start_time)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      - |
+        CREATE TABLE IF NOT EXISTS job_reconcile_pending (
+            attempt_key VARCHAR(160) PRIMARY KEY,
+            display_id VARCHAR(64) NOT NULL,
+            seen_job_id BIGINT NULL,
+            submit_time DATETIME NULL,
+            attempts INT NOT NULL DEFAULT 0,
+            observed_at DATETIME NOT NULL,
+            queued_at DATETIME NOT NULL,
+            INDEX idx_job_reconcile_display (display_id),
+            INDEX idx_job_reconcile_queued (queued_at),
+            INDEX idx_job_reconcile_turn (attempts, queued_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      - |
+        CREATE TABLE IF NOT EXISTS job_queue (
+            display_id VARCHAR(64) PRIMARY KEY,
+            job_id BIGINT NULL,
+            name TEXT,
+            `user` VARCHAR(64),
+            account VARCHAR(64),
+            state VARCHAR(32),
+            submit_time DATETIME NULL,
+            observed_at DATETIME NOT NULL,
+            INDEX idx_job_queue_state (state)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   block:
     - name: Create Slurm monitoring schema on managed mysql service
       mysql_query:
         login_user: "{{ mysql_admin_username }}"
         login_password: "{{ mysql_admin_password }}"
-        login_host: "{{ mysql_service_host }}"
+        login_host: "{{ slurm_monitoring_db_host }}"
+        login_port: "{{ slurm_monitoring_db_port | default(3306) }}"
         login_db: "{{ slurm_monitoring_db_name | default('slurm_jobs') }}"
         query: "{{ slurm_monitoring_schema_queries }}"
       when: (slurm_monitoring_mysql_backend | default('managed')) == 'managed'
@@ -107,7 +163,8 @@
   mysql_user:
     login_user: "{{ mysql_admin_username }}"
     login_password: "{{ mysql_admin_password }}"
-    login_host: "{{ mysql_service_host }}"
+    login_host: "{{ slurm_monitoring_db_host }}"
+    login_port: "{{ slurm_monitoring_db_port | default(3306) }}"
     host: "%"
     name: "{{ slurm_monitoring_db_user | default('slurm_exporter') }}"
     priv: "{{ slurm_monitoring_db_name | default('slurm_jobs') }}.*:SELECT,INSERT,UPDATE,DELETE,CREATE,ALTER,INDEX"
@@ -133,7 +190,8 @@
   mysql_user:
     login_user: "{{ mysql_admin_username }}"
     login_password: "{{ mysql_admin_password }}"
-    login_host: "{{ mysql_service_host }}"
+    login_host: "{{ slurm_monitoring_db_host }}"
+    login_port: "{{ slurm_monitoring_db_port | default(3306) }}"
     host: "%"
     name: "{{ slurm_monitoring_grafana_db_user | default('slurm_grafana') }}"
     priv: "{{ slurm_monitoring_db_name | default('slurm_jobs') }}.*:SELECT"

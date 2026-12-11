@@ -6,9 +6,7 @@
 bootstrap_script_name=""
 
 # Default wait times for cluster-wide one-time installs.
-: "${BOOTSTRAP_ANSIBLE_INSTALL_LOCK_TIMEOUT_SECONDS:=1200}"
 : "${BOOTSTRAP_PYTHON_INSTALL_LOCK_TIMEOUT_SECONDS:=1800}"
-readonly BOOTSTRAP_ANSIBLE_INSTALL_LOCK_TIMEOUT_SECONDS
 readonly BOOTSTRAP_PYTHON_INSTALL_LOCK_TIMEOUT_SECONDS
 
 configure_hpc_apt_acquire() {
@@ -96,74 +94,26 @@ run_with_retry() {
   return "${rc}"
 }
 
-# Coordinate long one-time installs: uses the caller's marker_* globals, sets
-# acquired=true only for the node that should perform the install, and lets
-# other nodes wait for the success marker.
-acquire_install_lock() {
-  local install_name="${1}"
-  local timeout_seconds="${2}"
-  local timeout
-  local setup_hostname
-
-  # Expected globals:
-  # - marker_install
-  # - marker_in_progress
-  # - marker_in_progress_hostname
-  # - acquired
-  acquired=false
-  timeout=$(( SECONDS + timeout_seconds ))
-  echo "Starting ${install_name} install lock loop timeout_seconds=${timeout_seconds}"
-
-  while (( SECONDS < timeout )); do
-    if [[ -f "${marker_install}" ]]; then
-      echo "${install_name} already installed and set up; found ${marker_install}"
-      break
-    fi
-
-    echo "Attempting to acquire install lock ${marker_in_progress}"
-    if mkdir "${marker_in_progress}" 2>/dev/null; then
-      acquired=true
-      hostname > "${marker_in_progress_hostname}" || true
-      echo "Acquired install lock; hostname recorded in ${marker_in_progress_hostname}"
-
-      # Another node may have finished between our success check and lock acquisition.
-      if [[ -f "${marker_install}" ]]; then
-        echo "Success marker appeared after lock acquisition; releasing lock"
-        rm -rf "${marker_in_progress}"
-        acquired=false
-      fi
-      break
-    fi
-
-    setup_hostname="unknown"
-    if [[ -f "${marker_in_progress_hostname}" ]]; then
-      setup_hostname=$(cat "${marker_in_progress_hostname}" 2>/dev/null || true)
-      [[ -n "${setup_hostname}" ]] || setup_hostname="unknown"
-    fi
-
-    echo "${install_name} already being installed by ${setup_hostname}; waiting 15s remaining=$(( timeout - SECONDS ))s"
-    sleep 15
-  done
-}
-
-# Protect a short critical section: acquire a mkdir lock, run one command, then
-# release the lock without reading install markers or changing acquired.
-run_with_mkdir_lock() {
+# Run a critical section in a subshell, releasing its lock on exit or interruption.
+# Call directly for functions relying on errexit; Bash disables it in if/&&/|| callers.
+run_with_mkdir_lock() (
+  set -e
   local lock_dir="${1}"
   local lock_name="${2}"
   local timeout_seconds="${3}"
   shift 3
   local timeout
   local lock_hostname
-  local rc=0
 
   timeout=$(( SECONDS + timeout_seconds ))
   while (( SECONDS < timeout )); do
     if mkdir "${lock_dir}" 2>/dev/null; then
+      trap 'rm -rf "${lock_dir}"' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
       hostname > "${lock_dir}/hostname" 2>/dev/null || true
-      "$@" || rc=$?
-      rm -rf "${lock_dir}"
-      return "${rc}"
+      "$@"
+      return
     fi
 
     lock_hostname="unknown"
@@ -178,4 +128,4 @@ run_with_mkdir_lock() {
 
   echo "Timed out waiting for ${lock_name} lock: ${lock_dir}" >&2
   return 1
-}
+)

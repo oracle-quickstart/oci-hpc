@@ -147,14 +147,13 @@
   run_once: true
 
 
-- name: Copy mgmt utility
+- name: Link mgmt utility
   become: true
-  ansible.builtin.template:
-    src: templates/mgmt_controller.j2
+  ansible.builtin.file:
+    src: "{{ mgmt_path }}"
     dest: "/usr/local/bin/mgmt"
-    owner: "{{ cluster_admin_user }}"
-    group: "{{ cluster_admin_user }}"
-    mode: "0775"
+    state: link
+    force: true
   run_once: true
 
 - name: Install mgmt bash completion
@@ -169,7 +168,7 @@
 
 - name: Import the initial_configs into the DB
   become: false
-  shell: "{{ venv_path }}/bin/python3 /config/mgmt/manage.py configurations create from-file --file /config/conf/initial_configs.conf"
+  shell: "{{ mgmt_path }} configurations create from-file --file /config/conf/initial_configs.conf"
 
 - name: Ensure logrotate package is installed
   become: true

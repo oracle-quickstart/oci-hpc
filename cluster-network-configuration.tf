@@ -26,8 +26,7 @@ resource "oci_core_instance_configuration" "cluster-network-instance_configurati
         "hostname_convention" = var.hostname_convention
       }
       metadata = {
-        # TODO: add user key to the authorized_keys 
-        ssh_authorized_keys = var.compute_node_ssh_key == "" ? "${var.ssh_key}\n${tls_private_key.ssh.public_key_openssh}" : "${var.ssh_key}\n${tls_private_key.ssh.public_key_openssh}${var.compute_node_ssh_key}\n"
+        ssh_authorized_keys = local.ssh_authorized_keys
         user_data           = base64encode(file("${path.module}/cloud-init.sh"))
       }
       instance_options {
@@ -94,5 +93,7 @@ resource "oci_core_instance_configuration" "cluster-network-instance_configurati
 
   lifecycle {
     create_before_destroy = true
+    # Keep the initial launch settings stable after mgmt takes ownership.
+    ignore_changes = [instance_details, source]
   }
 }

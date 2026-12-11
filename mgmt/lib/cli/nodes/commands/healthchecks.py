@@ -45,7 +45,10 @@ def healthchecks(ctx, nodes, type, exclude_node, reservation):
     slurm_state = get_slurm_state() if type in ("active", "multi-node", "all") and not reservation else {}
 
     if type == "passive" or type == "all":
-        run_command(nodes,"sudo /config/bin/uv_wrapper.sh run-venv /opt/oci-hpc/healthchecks/check_gpu_setup.py",print_output=True, clush_parallel_executions=cfg["clush_parallel_executions"])
+        run_command(nodes,
+                    "sudo /opt/oci-hpc/healthchecks/check_gpu_setup",
+                    print_output=True,
+                    clush_parallel_executions=cfg["clush_parallel_executions"])
     for node in nodes:
         reservation_id = get_healthcheck_reservation(node, slurm_state, reservation)
         if type=="active" or type == "all":

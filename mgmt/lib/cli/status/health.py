@@ -58,9 +58,8 @@ def render_health(no_color):
     slurm_enabled = to_bool(inventory.get("slurm"), default=True)
     slurm_federation = to_bool(inventory.get("slurm_federation"), default=False)
     ldap_enabled = to_bool(inventory.get("ldap"), default=False)
-    add_nfs = to_bool(inventory.get("add_nfs"), default=False)
     shared_home = (inventory.get("shared_home") or "").strip().lower()
-    nfs_source_ip = (inventory.get("nfs_source_IP") or "").strip()
+    home_source_host = (inventory.get("home_source_host") or inventory.get("nfs_source_host") or "").strip()
     backup_hostname = (inventory.get("slurm_backup_hostname") or "").strip()
 
     echo_header("Controller services", no_color)
@@ -101,18 +100,13 @@ def render_health(no_color):
     mount_checks = [
         check_nfs_mount("config mount", "/config"),
     ]
-    if shared_home == "fss" and add_nfs:
+    if shared_home == "fss":
         mount_checks.append(
-            check_nfs_mount("home mount", "/home", expected_source=nfs_source_ip)
+            check_nfs_mount("home mount", "/home", expected_source=home_source_host)
         )
     elif shared_home == "nfs":
         mount_checks.append(check_service("nfs server", ("nfs-server", "nfs-kernel-server")))
         mount_checks.append(check_home_export())
-    elif shared_home == "fss":
-        # site.yml only mounts /home on the controller when add_nfs is set.
-        mount_checks.append(
-            Check("home mount", Status.SKIP, "shared_home=fss without add_nfs; /home is local")
-        )
     else:
         mount_checks.append(
             Check("home mount", Status.SKIP, f"shared_home={shared_home or 'unset'}; /home is local")

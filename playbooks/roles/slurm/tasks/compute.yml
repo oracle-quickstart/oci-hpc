@@ -139,6 +139,40 @@
     mode: "0755"
   when: rdma_enabled | bool
 
+- name: Resolve the scratch RAID mount unit
+  ansible.builtin.command:
+    argv:
+      - systemd-escape
+      - --path
+      - --suffix=mount
+      - "{{ nvme_path_edited }}"
+  register: slurmd_scratch_mount
+  changed_when: false
+  check_mode: false
+  when: mdadm_vol | default(false) | bool
+
+- name: Get configured NFS mount units for startup warmup
+  ansible.builtin.command:
+    argv:
+      - systemd-escape
+      - --path
+      - --suffix=mount
+      - "{{ item }}"
+  loop: "{{ slurm_nfs_warmup_paths }}"
+  register: slurm_nfs_warmup_units
+  changed_when: false
+  check_mode: false
+
+# Protected shared home has its own Slurm dependency and mount timeout.
+- name: Select mount units for Slurm NFS warmup
+  ansible.builtin.set_fact:
+    slurm_nfs_mount_units: >-
+      {{
+        slurm_nfs_warmup_units.results | map(attribute='stdout')
+        | reject('in', ['home.mount'] if protected_shared_home | default(false) | bool else [])
+        | list
+      }}
+
 - name: Render systemd units for slurmd and munge
   become: true
   ansible.builtin.template:
@@ -174,7 +208,7 @@
 
 - name: Wait for munge key
   ansible.builtin.wait_for:
-    path: /config/key/munge.key
+    path: /config/etc/keys/munge.key
     state: present
     timeout: 300
     sleep: 30
@@ -184,7 +218,7 @@
 - name: Copy munge key
   become: true
   ansible.builtin.copy:
-    src: /config/key/munge.key
+    src: /config/etc/keys/munge.key
     dest: /etc/munge/munge.key
     owner: munge
     group: munge
@@ -237,11 +271,26 @@
   retries: 5
   delay: 5
 
+- name: Wait for Slurm to register the node before reserving it
+  ansible.builtin.command: "scontrol show node {{ ansible_facts['hostname'] }}"
+  register: initial_validation_node
+  changed_when: false
+  until: initial_validation_node.rc == 0
+  retries: 60
+  delay: 5
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+
 - name: Check if reservation exists
   become: true
   ansible.builtin.command: "scontrol show reservation InitialValidation"
   register: reservation
-  ignore_errors: true
+  changed_when: false
+  failed_when: >-
+    reservation.rc != 0 and
+    'not found' not in (reservation.stdout | lower)
   when:
     - "'GPU' in shape"
     - rdma_enabled|bool
@@ -251,10 +300,14 @@
   become: true
   ansible.builtin.command: "scontrol create reservation starttime=now duration=UNLIMITED Nodes={{ ansible_facts['hostname'] }} user={{ cluster_admin_user }} reservation=InitialValidation"
   register: create_reservation
-  until: create_reservation is not failed
+  until: >-
+    create_reservation.rc == 0 or
+    'Duplicate reservation name' in (create_reservation.stderr | default(''))
+  failed_when: >-
+    create_reservation.rc != 0 and
+    'Duplicate reservation name' not in (create_reservation.stderr | default(''))
   retries: 5
   delay: 5
-  ignore_errors: true
   when:
     - "'GPU' in shape"
     - rdma_enabled | bool
@@ -269,21 +322,98 @@
   until: append_reservation is not failed
   retries: 5
   delay: 5
-  ignore_errors: true
   when:
     - "'GPU' in shape"
     - rdma_enabled | bool
-    - (reservation is defined and reservation.rc == 0) or (create_reservation is defined and create_reservation.rc != 0)
+    - reservation.rc == 0 or (create_reservation is defined and (create_reservation.rc | default(0)) != 0)
     - active_healthchecks|bool
+
+- name: Read InitialValidation membership before clearing the drain
+  ansible.builtin.command: scontrol -o show reservation InitialValidation
+  register: initial_validation_reservation
+  changed_when: false
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+
+- name: Expand InitialValidation hostnames
+  ansible.builtin.command:
+    argv:
+      - scontrol
+      - show
+      - hostnames
+      - "{{ initial_validation_reservation.stdout | regex_findall('Nodes=([^ ]+)') | first }}"
+  register: initial_validation_hostnames
+  changed_when: false
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+
+- name: Require this node in InitialValidation before clearing the drain
+  ansible.builtin.assert:
+    that: ansible_facts['hostname'] in initial_validation_hostnames.stdout_lines
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+
+- name: Check whether this node has the initial validation drain
+  ansible.builtin.command: "scontrol show node {{ ansible_facts['hostname'] }}"
+  register: initial_validation_hold
+  changed_when: false
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+
+- name: Clear the initial drain after the reservation is established
+  become: true
+  ansible.builtin.command: "scontrol update NodeName={{ ansible_facts['hostname'] }} State=UNDRAIN"
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+    - "'Reason=InitialValidationPending' in initial_validation_hold.stdout"
 
 - name: Test the node
   ansible.builtin.shell: "timeout 60s srun -N 1 --reservation InitialValidation -w {{ ansible_facts['hostname'] }} hostname"
+  # Health failures must not stop provisioning; Slurm keeps unhealthy nodes drained.
   ignore_errors: true
   register: test_result
   when:
     - "'GPU' in shape"
     - rdma_enabled | bool
     - active_healthchecks|bool
+
+- name: Use the normal Slurm registration after reserving the node
+  ansible.builtin.set_fact:
+    initial_validation_registration: false
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+    - permanent | bool
+
+- name: Render the normal slurmd unit after reserving the node
+  become: true
+  ansible.builtin.template:
+    src: systemd/slurmd.service.d/unit.conf.j2
+    dest: /etc/systemd/system/slurmd.service.d/unit.conf
+    backup: true
+  register: normal_slurmd_unit
+  when:
+    - "'GPU' in shape"
+    - rdma_enabled | bool
+    - active_healthchecks | bool
+    - permanent | bool
+
+- name: Reload the normal slurmd unit without restarting jobs
+  become: true
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: normal_slurmd_unit is changed
 
 - name: Reconfigure slurm
   become: true

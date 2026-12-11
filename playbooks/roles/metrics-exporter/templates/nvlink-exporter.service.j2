@@ -7,6 +7,7 @@ After=network-online.target nvidia-persistenced.service
 User={{ prometheus_user }}
 Group={{ prometheus_user }}
 Type=simple
+Environment=NVLINK_POLL_INTERVAL_SECONDS={{ metrics_exporter_nvlink_interval_seconds }}
 ExecStart={{venv_path}}/bin/python3 /usr/local/bin/nvlink_counters_exporter.py
 Restart=on-failure
 RestartSec=10

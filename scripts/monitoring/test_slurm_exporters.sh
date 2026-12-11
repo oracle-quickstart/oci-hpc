@@ -8,14 +8,34 @@
 set -e
 
 # Configuration
-CLUSTER=${CLUSTER:-$(sacctmgr -n show cluster | awk '{print $1}' | head -1)}
+CLUSTER=${CLUSTER:-}
 REST_EXPORTER_URL=${REST_EXPORTER_URL:-http://localhost:9901}  # slurm_rest_exporter.py
 JOB_EXPORTER_URL=${JOB_EXPORTER_URL:-http://localhost:9902}    # slurm_job_exporter.py
 TEST_PARTITION=${TEST_PARTITION:-compute}
-TEST_USER=${TEST_USER:-$USER}
-GPUS_PER_NODE=${GPUS_PER_NODE:-8}
-JOB_SCRIPT_DIR="/tmp/slurm_test_jobs"
-RESERVATION_NAME=${RESERVATION_NAME:-test_resv}
+TEST_USER=${TEST_USER:-${SUDO_USER:-$USER}}
+GPUS_PER_NODE=${GPUS_PER_NODE:-auto}
+TEST_CPUS_PER_TASK=${TEST_CPUS_PER_TASK:-1}
+TEST_MEM_MB=${TEST_MEM_MB:-1024}
+GPU_JOB_SECONDS=${GPU_JOB_SECONDS:-90}
+JOB_LOG_DIR=${JOB_LOG_DIR:-/tmp}
+MYSQL_DEFAULTS_FILE=${MYSQL_DEFAULTS_FILE:-}
+TEST_ACCOUNT=${TEST_ACCOUNT:-training}
+TEST_TIMEOUT=${TEST_TIMEOUT:-1800}
+CONNECTION_WINDOW=${CONNECTION_WINDOW:-90}
+EXPORTER_DB_USER=${EXPORTER_DB_USER:-slurm_exporter}
+TEST_DATABASE=${TEST_DATABASE:-slurm_jobs}
+PREEMPTED_JOB=
+NODE_FAIL_JOB=
+REQUIRE_STATE_TESTS=false
+AVAILABLE_NODES=0
+SUBMISSION_FAILURES=0
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+CHECKS_HELPER="$SCRIPT_DIR/slurm_exporter_checks.py"
+JOB_SCRIPT_DIR=${JOB_SCRIPT_DIR:-/tmp/slurm_test_jobs}
+METRICS_DIR=${METRICS_DIR:-$JOB_SCRIPT_DIR}
+RUN_TAG="$(date +%s)_$$_$(od -An -N8 -tx1 /dev/urandom | tr -d '[:space:]')"
+STATE_DIR=${SLURM_EXPORTER_TEST_STATE_DIR:-"$HOME/.slurm-exporter-tests/legacy"}
+RESERVATION_NAME=${RESERVATION_NAME:-test_resv_$RUN_TAG}
 
 # Users to use for job submission (space-separated, must exist on all nodes)
 # Default: current user. Set TEST_USERS="ubuntu alice bob" for multiple users.
@@ -33,6 +53,10 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 err() { echo -e "${RED}[ERROR]${NC} $1"; }
 section() { echo -e "\n${BLUE}=== $1 ===${NC}"; }
 
+ensure_state_dir() {
+    (umask 077; mkdir -p "$STATE_DIR" && touch "$STATE_DIR/jobs" "$STATE_DIR/reservations")
+}
+
 gpu_count_at_most() {
     local requested=$1
 
@@ -43,35 +67,73 @@ gpu_count_at_most() {
     fi
 }
 
-parse_gpus_per_node_option() {
-    local option
-
+parse_resource_options() {
+    local option value
     while [ $# -gt 0 ]; do
         option=$1
         case "$option" in
-            --gpus-per-node)
+            --gpus-per-node|--cpus-per-task|--mem-mb|--job-seconds|--partition|--account|--mysql-defaults-file|--database|--timeout|--connection-window|--preempted-job|--node-fail-job)
                 shift
-                if [ $# -eq 0 ]; then
-                    err "--gpus-per-node requires a positive integer"
-                    return 1
-                fi
-                GPUS_PER_NODE=$1
+                if [ $# -eq 0 ]; then err "$option requires a value"; return 1; fi
+                value=$1
                 ;;
-            --gpus-per-node=*)
-                GPUS_PER_NODE=${option#*=}
+            --gpus-per-node=*|--cpus-per-task=*|--mem-mb=*|--job-seconds=*|--partition=*|--account=*|--mysql-defaults-file=*|--database=*|--timeout=*|--connection-window=*|--preempted-job=*|--node-fail-job=*)
+                value=${option#*=}
+                option=${option%%=*}
                 ;;
+            --require-state-tests) REQUIRE_STATE_TESTS=true; shift; continue ;;
+            --setup-accounts|--setup-users|--create-scripts|--submit-jobs|--submit-cpu-jobs|--submit-gpu-jobs|--generate-history|--create-reservation|--check-metrics|--verify-metrics|--show-status|--cleanup|--undo-setup|--full-test|--all|--help|-h|--show-resources|--accounting-tests|--pr1095-tests)
+                shift; continue ;;
+            *) err "Unknown option: $option"; return 1 ;;
+        esac
+        if [[ -z "$value" || "$value" == --* ]]; then err "$option requires a value"; return 1; fi
+        case "$option" in
+            --gpus-per-node) GPUS_PER_NODE=$value ;;
+            --cpus-per-task) TEST_CPUS_PER_TASK=$value ;;
+            --mem-mb) TEST_MEM_MB=$value ;;
+            --job-seconds) GPU_JOB_SECONDS=$value ;;
+            --partition) TEST_PARTITION=$value ;;
+            --account) TEST_ACCOUNT=$value ;;
+            --mysql-defaults-file) MYSQL_DEFAULTS_FILE=$value ;;
+            --database) TEST_DATABASE=$value ;;
+            --timeout) TEST_TIMEOUT=$value ;;
+            --connection-window) CONNECTION_WINDOW=$value ;;
+            --preempted-job) PREEMPTED_JOB=$value ;;
+            --node-fail-job) NODE_FAIL_JOB=$value ;;
         esac
         shift
     done
-
-    if ! [[ "$GPUS_PER_NODE" =~ ^[1-9][0-9]*$ ]]; then
-        err "Invalid GPU count '$GPUS_PER_NODE': --gpus-per-node requires a positive integer"
-        return 1
+    if [[ "$GPUS_PER_NODE" != auto && ! "$GPUS_PER_NODE" =~ ^[1-9][0-9]*$ ]]; then
+        err "--gpus-per-node must be auto or a positive integer"; return 1
     fi
+    for value in "$TEST_CPUS_PER_TASK" "$TEST_MEM_MB" "$GPU_JOB_SECONDS" "$TEST_TIMEOUT" "$CONNECTION_WINDOW"; do
+        if ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then err "Resource and timeout options require positive integers"; return 1; fi
+    done
+}
+
+detect_resources() {
+    local profile
+    profile=$(python3 "$CHECKS_HELPER" profile --partition "$TEST_PARTITION" \
+        --gpus-per-node "$GPUS_PER_NODE" --cpus-per-task "$TEST_CPUS_PER_TASK" --mem-mb "$TEST_MEM_MB") || return 1
+    read -r TEST_CPUS_PER_TASK TEST_MEM_MB GPUS_PER_NODE AVAILABLE_NODES <<< "$profile"
+    log "Partition $TEST_PARTITION: $AVAILABLE_NODES eligible node(s), $GPUS_PER_NODE GPU(s)/node; jobs request $TEST_CPUS_PER_TASK CPU(s), $TEST_MEM_MB MiB/node"
+}
+
+run_accounting_tests() {
+    local args=(run --partition "$TEST_PARTITION" --account "$TEST_ACCOUNT" --user "$TEST_USER"
+        --gpus-per-node "$GPUS_PER_NODE" --cpus-per-task "$TEST_CPUS_PER_TASK" --mem-mb "$TEST_MEM_MB"
+        --database "$TEST_DATABASE" --job-seconds "$GPU_JOB_SECONDS" --job-exporter-url "$JOB_EXPORTER_URL" --rest-exporter-url "$REST_EXPORTER_URL" --timeout "$TEST_TIMEOUT" --connection-window "$CONNECTION_WINDOW"
+        --exporter-db-user "$EXPORTER_DB_USER")
+    if [[ -z "$MYSQL_DEFAULTS_FILE" ]]; then err "--accounting-tests requires --mysql-defaults-file"; return 1; fi
+    args+=(--mysql-defaults-file "$MYSQL_DEFAULTS_FILE")
+    [[ -z "$PREEMPTED_JOB" ]] || args+=(--preempted-job "$PREEMPTED_JOB")
+    [[ -z "$NODE_FAIL_JOB" ]] || args+=(--node-fail-job "$NODE_FAIL_JOB")
+    [[ "$REQUIRE_STATE_TESTS" != true ]] || args+=(--require-state-tests)
+    python3 "$CHECKS_HELPER" "${args[@]}"
 }
 
 # =============================================================================
-# Account Setup - Hierarchical structure for 3-node CPU cluster
+# Account Setup - Hierarchical test accounts
 # =============================================================================
 setup_accounts() {
     section "Setting up hierarchical Slurm accounts"
@@ -136,10 +198,11 @@ setup_users() {
 }
 
 # =============================================================================
-# Job Scripts - Create test job scripts for CPU workloads
+# Job Scripts - Create CPU and GPU test workloads
 # =============================================================================
 create_job_scripts() {
     section "Creating test job scripts"
+    detect_resources
 
     local gpu_multi_count
     local gpu_memory_count
@@ -148,8 +211,6 @@ create_job_scripts() {
 
     mkdir -p "$JOB_SCRIPT_DIR"
 
-    # Create log directory
-    mkdir -p /tmp/slurm_logs 2>/dev/null || true
 
     # Short CPU job (1-2 minutes)
     cat > "$JOB_SCRIPT_DIR/short_cpu.sh" << 'EOF'
@@ -336,12 +397,13 @@ sleep 15
 echo "Done"
 EOF
 
+    if (( GPUS_PER_NODE > 0 )); then
     # ===========================================
     # GPU jobs sized for the configured GPUs per node
     # ===========================================
     log "Configuring GPU jobs for $GPUS_PER_NODE GPU(s) per node"
 
-    # Single GPU training job (uses 1 GPU, ~10 min)
+    # Single GPU workload (duration is configured below)
     cat > "$JOB_SCRIPT_DIR/gpu_single.sh" << 'EOF'
 #!/bin/bash
 #SBATCH --job-name=gpu_single
@@ -385,7 +447,7 @@ PYTHON
 echo "Job completed at $(date)"
 EOF
 
-    # Multi-GPU training job (uses 4 GPUs, ~15 min)
+    # Multi-GPU workload (up to four configured GPUs)
     cat > "$JOB_SCRIPT_DIR/gpu_multi.sh" << 'EOF'
 #!/bin/bash
 #SBATCH --job-name=gpu_multi
@@ -405,7 +467,7 @@ nvidia-smi
 # Multi-GPU stress
 python3 << 'PYTHON'
 import torch
-import torch.multiprocessing as mp
+from concurrent.futures import ThreadPoolExecutor
 import time
 import os
 
@@ -432,15 +494,12 @@ if __name__ == '__main__':
     print(f"Found {num_gpus} GPUs")
 
     duration = 900  # 15 minutes
-    processes = []
-
-    for gpu_id in range(num_gpus):
-        p = mp.Process(target=gpu_worker, args=(gpu_id, duration))
-        p.start()
-        processes.append(p)
-
-    for p in processes:
-        p.join()
+    if not num_gpus:
+        raise RuntimeError("No CUDA device visible to the GPU allocation")
+    with ThreadPoolExecutor(max_workers=num_gpus) as workers:
+        futures = [workers.submit(gpu_worker, gpu_id, duration) for gpu_id in range(num_gpus)]
+        for future in futures:
+            future.result()
 
     print("All GPU workers completed")
 PYTHON
@@ -448,7 +507,7 @@ PYTHON
 echo "Job completed at $(date)"
 EOF
 
-    # Full node GPU job (all configured GPUs, ~20 min)
+    # Full node GPU workload (all configured GPUs)
     cat > "$JOB_SCRIPT_DIR/gpu_fullnode.sh" << 'EOF'
 #!/bin/bash
 #SBATCH --job-name=gpu_fullnode
@@ -467,7 +526,7 @@ nvidia-smi
 
 python3 << 'PYTHON'
 import torch
-import torch.multiprocessing as mp
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 def gpu_stress(gpu_id, duration):
@@ -491,20 +550,18 @@ if __name__ == '__main__':
     num_gpus = torch.cuda.device_count()
     duration = 1200  # 20 minutes
 
-    processes = []
-    for gpu_id in range(num_gpus):
-        p = mp.Process(target=gpu_stress, args=(gpu_id, duration))
-        p.start()
-        processes.append(p)
-
-    for p in processes:
-        p.join()
+    if not num_gpus:
+        raise RuntimeError("No CUDA device visible to the GPU allocation")
+    with ThreadPoolExecutor(max_workers=num_gpus) as workers:
+        futures = [workers.submit(gpu_stress, gpu_id, duration) for gpu_id in range(num_gpus)]
+        for future in futures:
+            future.result()
 PYTHON
 
 echo "Job completed at $(date)"
 EOF
 
-    # Multi-node GPU job (2 nodes, all GPUs)
+    # Two-node GPU workload (one task per node handles visible GPUs)
     cat > "$JOB_SCRIPT_DIR/gpu_multinode.sh" << 'EOF'
 #!/bin/bash
 #SBATCH --job-name=gpu_multinode
@@ -530,21 +587,22 @@ python3 << PYTHON
 import torch
 import time
 
-gpu_id = int("$SLURM_LOCALID")
-torch.cuda.set_device(gpu_id)
-device = torch.device(f"cuda:{gpu_id}")
+devices = [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
+if not devices:
+    raise RuntimeError("No CUDA device visible to the GPU allocation")
 
 size = 8192
 duration = 1200  # 20 minutes
 start = time.time()
 
 while time.time() - start < duration:
-    a = torch.randn(size, size, device=device)
-    b = torch.randn(size, size, device=device)
-    c = torch.mm(a, b)
-    torch.cuda.synchronize()
+    for device in devices:
+        a = torch.randn(size, size, device=device)
+        b = torch.randn(size, size, device=device)
+        c = torch.mm(a, b)
+        torch.cuda.synchronize(device)
 
-print(f"GPU {gpu_id} on $(hostname) completed")
+print("All visible GPUs on $(hostname) completed")
 PYTHON
 '
 
@@ -575,16 +633,16 @@ import time
 tensors = []
 for gpu_id in range(torch.cuda.device_count()):
     device = torch.device(f'cuda:{gpu_id}')
-    # Allocate ~30GB per GPU (A100 40GB)
-    for i in range(6):
-        t = torch.randn(1024, 1024, 1280, device=device)  # ~5GB each
-        tensors.append(t)
-    print(f"GPU {gpu_id}: allocated ~30GB")
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    elements = max(1, int(free_bytes * 0.20) // 4)
+    t = torch.empty(elements, dtype=torch.float32, device=device).normal_()
+    tensors.append(t)
+    print(f"GPU {gpu_id}: allocated {elements * 4} bytes (20% of free VRAM)")
 
 # Keep memory allocated and do some work
 for i in range(600):  # 10 minutes
     for t in tensors:
-        _ = t * 2.0
+        t.mul_(1.000001)
     if i % 60 == 0:
         print(f"Running for {i}s...")
     time.sleep(1)
@@ -633,6 +691,17 @@ EOF
         "$JOB_SCRIPT_DIR/gpu_fullnode.sh" \
         "$JOB_SCRIPT_DIR/gpu_multinode.sh"
     rm -f "$JOB_SCRIPT_DIR"/*.bak
+    else
+        local script
+        for script in gpu_single gpu_multi gpu_fullnode gpu_multinode gpu_memory gpu_quick; do
+            rm -f "$JOB_SCRIPT_DIR/$script.sh"
+        done
+        log "CPU-only partition: no GPU scripts generated"
+    fi
+
+    python3 "$CHECKS_HELPER" normalize --script-dir "$JOB_SCRIPT_DIR" --partition "$TEST_PARTITION" \
+        --gpus-per-node "$GPUS_PER_NODE" --cpus-per-task "$TEST_CPUS_PER_TASK" --mem-mb "$TEST_MEM_MB" \
+        --job-seconds "$GPU_JOB_SECONDS" --log-dir "$JOB_LOG_DIR"
 
     chmod +x "$JOB_SCRIPT_DIR"/*.sh
     log "Job scripts created in $JOB_SCRIPT_DIR"
@@ -647,18 +716,37 @@ submit_as_user() {
     local account=$2
     local script=$3
     local extra_args=${4:-}
+    local job_name="smtest_${RUN_TAG}_$(basename "$script" .sh)"
+    local output job_id
 
-    # Use sudo to submit as the specified user if different from current
-    if [ "$user" != "$USER" ]; then
-        if sudo -n true 2>/dev/null; then
-            sudo -u "$user" sbatch --account="$account" --partition="$TEST_PARTITION" $extra_args "$script" 2>/dev/null
-        else
-            warn "Cannot sudo to $user, submitting as $USER"
-            sbatch --account="$account" --partition="$TEST_PARTITION" $extra_args "$script" 2>/dev/null
-        fi
-    else
-        sbatch --account="$account" --partition="$TEST_PARTITION" $extra_args "$script" 2>/dev/null
+    local command_prefix=()
+    local extra=()
+    if [[ "$user" != "$(id -un)" ]]; then
+        command_prefix=(sudo -n -u "$user")
     fi
+    read -r -a extra <<< "$extra_args"
+    ensure_state_dir || { err "Cannot prepare test state in $STATE_DIR"; return 1; }
+    if ! "${command_prefix[@]}" sbatch --test-only --job-name="$job_name" --account="$account" --partition="$TEST_PARTITION" "${extra[@]}" "$script"; then
+        err "Preflight rejected $script for user=$user account=$account; no job submitted"
+        ((++SUBMISSION_FAILURES))
+        return 1
+    fi
+    if ! output=$("${command_prefix[@]}" sbatch --parsable --job-name="$job_name" --account="$account" --partition="$TEST_PARTITION" "${extra[@]}" "$script"); then
+        ((++SUBMISSION_FAILURES))
+        return 1
+    fi
+    job_id=${output%%;*}
+    if [[ ! $job_id =~ ^[0-9]+$ ]]; then
+        err "Could not record submitted job ID: $output; inspect the queue manually"
+        ((++SUBMISSION_FAILURES))
+        return 1
+    fi
+    if ! printf '%s|%s|%s\n' "$job_id" "$user" "$job_name" >> "$STATE_DIR/jobs"; then
+        err "Could not record job $job_id in $STATE_DIR/jobs; inspect it manually"
+        ((++SUBMISSION_FAILURES))
+        return 1
+    fi
+    log "Submitted job $job_id ($job_name)"
 }
 
 # =============================================================================
@@ -675,7 +763,7 @@ get_test_user() {
 # Helper: Detect GPU resources
 # =============================================================================
 has_gpu_resources() {
-    sinfo -h -o "%G" 2>/dev/null | grep -Eqi '(^|,|:)gpu|gres/gpu'
+    (( GPUS_PER_NODE > 0 ))
 }
 
 # =============================================================================
@@ -686,14 +774,10 @@ submit_jobs() {
 
     create_job_scripts
 
-    # Auto-detect partition if not set
-    if ! sinfo -p "$TEST_PARTITION" &>/dev/null; then
-        TEST_PARTITION=$(sinfo -h -o "%P" | head -1 | tr -d '*')
-        log "Using partition: $TEST_PARTITION"
-    fi
 
     log "Using users: $TEST_USERS"
 
+    SUBMISSION_FAILURES=0
     local submitted=0
     local user_idx=0
 
@@ -711,21 +795,25 @@ submit_jobs() {
             local user=$(get_test_user $user_idx)
             log "$user: GPU jobs (account=$account)"
 
-            submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_single.sh" && ((submitted++)) || true
-            submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_multi.sh" && ((submitted++)) || true
-            submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_quick.sh" && ((submitted++)) || true
+            submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_single.sh" && ((++submitted)) || true
+            submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_multi.sh" && ((++submitted)) || true
+            submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_quick.sh" && ((++submitted)) || true
 
-            ((user_idx++))
+            ((++user_idx))
         done
 
         # Full node and multi-node jobs
         user=$(get_test_user 0)
         log "$user: Full node GPU job (account=training)"
-        submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/gpu_fullnode.sh" && ((submitted++)) || true
+        submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/gpu_fullnode.sh" && ((++submitted)) || true
 
         user=$(get_test_user 1)
         log "$user: Multi-node GPU job (account=benchmark)"
-        submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/gpu_multinode.sh" && ((submitted++)) || true
+        if (( AVAILABLE_NODES >= 2 )); then
+            submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/gpu_multinode.sh" && ((++submitted)) || true
+        else
+            warn "Skipping multi-node job: fewer than two eligible nodes or partition MaxNodes < 2"
+        fi
     else
         warn "No GPU resources detected by sinfo; skipping GPU job submissions"
     fi
@@ -740,32 +828,40 @@ submit_jobs() {
         local user=$(get_test_user $user_idx)
         log "$user: CPU jobs (account=$account)"
 
-        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/short_cpu.sh" && ((submitted++)) || true
-        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/medium_cpu.sh" && ((submitted++)) || true
+        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/short_cpu.sh" && ((++submitted)) || true
+        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/medium_cpu.sh" && ((++submitted)) || true
 
-        ((user_idx++))
+        ((++user_idx))
     done
 
     # Multi-node CPU job
     user=$(get_test_user 0)
-    submit_as_user "$user" "hpc" "$JOB_SCRIPT_DIR/multinode.sh" && ((submitted++)) || true
+    if (( AVAILABLE_NODES >= 2 )); then
+        submit_as_user "$user" "hpc" "$JOB_SCRIPT_DIR/multinode.sh" && ((++submitted)) || true
+    else
+        warn "Skipping multi-node job: fewer than two eligible nodes or partition MaxNodes < 2"
+    fi
 
     # Array job
     user=$(get_test_user 1)
-    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/array_job.sh" && ((submitted++)) || true
+    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/array_job.sh" && ((++submitted)) || true
 
     # =====================================================
     # Failing jobs for metrics variety
     # =====================================================
     log "Submitting jobs that will fail (for error metrics)..."
     user=$(get_test_user 0)
-    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/fail_job.sh" && ((submitted++)) || true
-    submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/fail_job.sh" && ((submitted++)) || true
+    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/fail_job.sh" && ((++submitted)) || true
+    submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/fail_job.sh" && ((++submitted)) || true
 
     log "Submitted $submitted jobs"
     echo ""
     echo "=== Job Queue ==="
     squeue -o "%.8i %.12j %.10u %.12a %.8T %.10M %.6D %.4C %R" | head -30
+    if (( SUBMISSION_FAILURES > 0 )); then
+        err "$SUBMISSION_FAILURES job submission(s) failed preflight/submission"
+        return 1
+    fi
 }
 
 # =============================================================================
@@ -776,14 +872,10 @@ submit_cpu_jobs() {
 
     create_job_scripts
 
-    # Auto-detect partition if not set
-    if ! sinfo -p "$TEST_PARTITION" &>/dev/null; then
-        TEST_PARTITION=$(sinfo -h -o "%P" | head -1 | tr -d '*')
-        log "Using partition: $TEST_PARTITION"
-    fi
 
     log "Using users: $TEST_USERS"
 
+    SUBMISSION_FAILURES=0
     local submitted=0
     local user_idx=0
     local cpu_accounts=("training" "inference" "benchmark" "hpc" "data" "analytics")
@@ -792,30 +884,38 @@ submit_cpu_jobs() {
         local user=$(get_test_user $user_idx)
         log "$user: CPU jobs (account=$account)"
 
-        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/short_cpu.sh" && ((submitted++)) || true
-        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/medium_cpu.sh" && ((submitted++)) || true
+        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/short_cpu.sh" && ((++submitted)) || true
+        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/medium_cpu.sh" && ((++submitted)) || true
 
-        ((user_idx++))
+        ((++user_idx))
     done
 
     local user
     user=$(get_test_user 0)
-    submit_as_user "$user" "hpc" "$JOB_SCRIPT_DIR/long_cpu.sh" && ((submitted++)) || true
-    submit_as_user "$user" "hpc" "$JOB_SCRIPT_DIR/multinode.sh" && ((submitted++)) || true
+    submit_as_user "$user" "hpc" "$JOB_SCRIPT_DIR/long_cpu.sh" && ((++submitted)) || true
+    if (( AVAILABLE_NODES >= 2 )); then
+        submit_as_user "$user" "hpc" "$JOB_SCRIPT_DIR/multinode.sh" && ((++submitted)) || true
+    else
+        warn "Skipping multi-node job: fewer than two eligible nodes or partition MaxNodes < 2"
+    fi
 
     user=$(get_test_user 1)
-    submit_as_user "$user" "data" "$JOB_SCRIPT_DIR/memory_job.sh" && ((submitted++)) || true
-    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/array_job.sh" && ((submitted++)) || true
+    submit_as_user "$user" "data" "$JOB_SCRIPT_DIR/memory_job.sh" && ((++submitted)) || true
+    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/array_job.sh" && ((++submitted)) || true
 
     log "Submitting CPU jobs that will fail intentionally (for error metrics)..."
     user=$(get_test_user 0)
-    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/fail_job.sh" && ((submitted++)) || true
-    submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/fail_job.sh" && ((submitted++)) || true
+    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/fail_job.sh" && ((++submitted)) || true
+    submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/fail_job.sh" && ((++submitted)) || true
 
     log "Submitted $submitted CPU-only jobs"
     echo ""
     echo "=== Job Queue ==="
     squeue -o "%.8i %.12j %.10u %.12a %.8T %.10M %.6D %.4C %R" | head -30
+    if (( SUBMISSION_FAILURES > 0 )); then
+        err "$SUBMISSION_FAILURES job submission(s) failed preflight/submission"
+        return 1
+    fi
 }
 
 # =============================================================================
@@ -833,6 +933,7 @@ submit_gpu_jobs() {
 
     log "Using users: $TEST_USERS"
 
+    SUBMISSION_FAILURES=0
     local submitted=0
     local accounts=("training" "ml" "benchmark" "simulation" "data")
 
@@ -840,27 +941,35 @@ submit_gpu_jobs() {
 
     # Full node jobs
     local user=$(get_test_user 0)
-    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/gpu_fullnode.sh" && ((submitted++)) || warn "Failed"
+    submit_as_user "$user" "training" "$JOB_SCRIPT_DIR/gpu_fullnode.sh" && ((++submitted)) || warn "Failed"
 
     user=$(get_test_user 1)
-    submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/gpu_fullnode.sh" && ((submitted++)) || warn "Failed"
+    submit_as_user "$user" "benchmark" "$JOB_SCRIPT_DIR/gpu_fullnode.sh" && ((++submitted)) || warn "Failed"
 
     # Multi-node job spanning both nodes
     user=$(get_test_user 0)
-    submit_as_user "$user" "ml" "$JOB_SCRIPT_DIR/gpu_multinode.sh" && ((submitted++)) || warn "Failed"
+    if (( AVAILABLE_NODES >= 2 )); then
+        submit_as_user "$user" "ml" "$JOB_SCRIPT_DIR/gpu_multinode.sh" && ((++submitted)) || warn "Failed"
+    else
+        warn "Skipping multi-node job: fewer than two eligible nodes or partition MaxNodes < 2"
+    fi
 
     # Queue up more GPU jobs cycling through users and accounts
     local user_idx=0
     for account in "${accounts[@]}"; do
         user=$(get_test_user $user_idx)
-        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_multi.sh" && ((submitted++)) || true
-        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_single.sh" && ((submitted++)) || true
-        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_memory.sh" && ((submitted++)) || true
-        ((user_idx++))
+        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_multi.sh" && ((++submitted)) || true
+        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_single.sh" && ((++submitted)) || true
+        submit_as_user "$user" "$account" "$JOB_SCRIPT_DIR/gpu_memory.sh" && ((++submitted)) || true
+        ((++user_idx))
     done
 
     log "Submitted $submitted GPU jobs"
     squeue -o "%.8i %.12j %.10u %.12a %.8T %.10M %.6D %.4C %.8b %R"
+    if (( SUBMISSION_FAILURES > 0 )); then
+        err "$SUBMISSION_FAILURES job submission(s) failed preflight/submission"
+        return 1
+    fi
 }
 
 # =============================================================================
@@ -888,7 +997,7 @@ generate_history() {
             fi
         done
 
-        ((user_idx++))
+        ((++user_idx))
     done
 
     log "Historical data jobs submitted. Wait for completion to see in sacct."
@@ -902,7 +1011,7 @@ create_reservation() {
     section "Creating test reservation"
 
     local node
-    node=$(sinfo -N -h -o "%N" | head -1)
+    node=$(sinfo -N -h -p "$TEST_PARTITION" -o "%N" | head -1)
 
     if [ -z "$node" ]; then
         warn "No nodes available for reservation"
@@ -912,15 +1021,39 @@ create_reservation() {
     local users
     users=$(echo "$TEST_USERS" | sed 's/[[:space:]][[:space:]]*/,/g')
 
-    local start
+    local start details field actual_name="" actual_start="" actual_node="" actual_users=""
     start=$(date +%Y-%m-%dT%H:%M:%S)
 
-    scontrol create reservation="$RESERVATION_NAME" \
+    ensure_state_dir || { err "Cannot prepare test state in $STATE_DIR"; return 1; }
+    if scontrol create reservation="$RESERVATION_NAME" \
         starttime="$start" duration=60 \
         nodes="$node" users="$users" \
-        flags=maint 2>/dev/null && \
-        log "Created reservation '$RESERVATION_NAME' on node $node for users $users" || \
+        flags=maint; then
+        if ! details=$(LC_ALL=C scontrol show reservation "$RESERVATION_NAME" -o); then
+            err "Could not verify created reservation $RESERVATION_NAME; inspect it manually"
+            return 1
+        fi
+        for field in $details; do
+            case "$field" in
+                ReservationName=*) actual_name=${field#*=} ;;
+                StartTime=*) actual_start=${field#*=} ;;
+                Nodes=*) actual_node=${field#*=} ;;
+                Users=*) actual_users=${field#*=} ;;
+            esac
+        done
+        if [[ $actual_name != "$RESERVATION_NAME" || -z $actual_start || -z $actual_node || -z $actual_users ]]; then
+            err "Incomplete identity for reservation $RESERVATION_NAME; inspect it manually"
+            return 1
+        fi
+        if ! printf '%s|%s|%s|%s\n' "$actual_name" "$actual_start" "$actual_node" "$actual_users" >> "$STATE_DIR/reservations"; then
+            err "Could not record reservation $RESERVATION_NAME; inspect it manually"
+            return 1
+        fi
+        log "Created reservation '$RESERVATION_NAME' on node $node for users $users"
+    else
         warn "Failed to create reservation '$RESERVATION_NAME' (may need Slurm admin privileges)"
+        return 1
+    fi
 }
 
 # =============================================================================
@@ -928,44 +1061,45 @@ create_reservation() {
 # =============================================================================
 check_metrics() {
     section "Checking exporter metrics"
+    mkdir -p "$METRICS_DIR"
 
     echo ""
     echo "=== REST Exporter ($REST_EXPORTER_URL) ==="
-    if curl -s --connect-timeout 5 "$REST_EXPORTER_URL/metrics" > /tmp/rest_metrics.txt 2>/dev/null; then
+    if curl -fsS --connect-timeout 5 --max-time 10 "$REST_EXPORTER_URL/metrics" > "$METRICS_DIR/rest_metrics.txt" 2>/dev/null; then
         log "REST exporter is responding"
 
         echo ""
         echo "Node metrics:"
-        grep -E "^slurm_node_state_count|^slurm_cpus_total|^slurm_gpus_total|^slurm_nodes_total" /tmp/rest_metrics.txt 2>/dev/null | head -10
+        grep -E "^slurm_node_state_count|^slurm_cpus_total|^slurm_gpus_total|^slurm_nodes_total" "$METRICS_DIR/rest_metrics.txt" 2>/dev/null | head -10
 
         echo ""
         echo "Job metrics:"
-        grep -E "^slurm_jobs_running|^slurm_jobs_pending|^slurm_job_info" /tmp/rest_metrics.txt 2>/dev/null | head -10
+        grep -E "^slurm_jobs_running|^slurm_jobs_pending|^slurm_job_info" "$METRICS_DIR/rest_metrics.txt" 2>/dev/null | head -10
 
         echo ""
         echo "Partition metrics:"
-        grep -E "^slurm_partition_" /tmp/rest_metrics.txt 2>/dev/null | head -10
+        grep -E "^slurm_partition_" "$METRICS_DIR/rest_metrics.txt" 2>/dev/null | head -10
 
         echo ""
         echo "Account metrics:"
-        grep -E "^slurm_account_" /tmp/rest_metrics.txt 2>/dev/null | head -10
+        grep -E "^slurm_account_" "$METRICS_DIR/rest_metrics.txt" 2>/dev/null | head -10
 
         echo ""
         echo "User metrics:"
-        grep -E "^slurm_alloc_.*_user_count" /tmp/rest_metrics.txt 2>/dev/null | head -10
+        grep -E "^slurm_alloc_.*_user_count" "$METRICS_DIR/rest_metrics.txt" 2>/dev/null | head -10
 
         echo ""
         echo "Reservation metrics:"
-        grep -E "^slurm_.*reservation" /tmp/rest_metrics.txt 2>/dev/null | head -10
+        grep -E "^slurm_.*reservation" "$METRICS_DIR/rest_metrics.txt" 2>/dev/null | head -10
     else
         warn "REST exporter not responding at $REST_EXPORTER_URL"
     fi
 
     echo ""
     echo "=== Job Exporter ($JOB_EXPORTER_URL) ==="
-    if curl -s --connect-timeout 5 "$JOB_EXPORTER_URL/metrics" > /tmp/job_metrics.txt 2>/dev/null; then
+    if curl -fsS --connect-timeout 5 --max-time 10 "$JOB_EXPORTER_URL/metrics" > "$METRICS_DIR/job_metrics.txt" 2>/dev/null; then
         log "Job exporter is responding"
-        grep -E "^slurm_" /tmp/job_metrics.txt 2>/dev/null | head -20
+        grep -E "^slurm_" "$METRICS_DIR/job_metrics.txt" 2>/dev/null | head -20
     else
         warn "Job exporter not responding at $JOB_EXPORTER_URL"
     fi
@@ -976,9 +1110,10 @@ check_metrics() {
 # =============================================================================
 verify_metrics() {
     section "Verifying expected metrics"
+    mkdir -p "$METRICS_DIR"
 
-    local METRICS_FILE="/tmp/rest_metrics.txt"
-    curl -s --connect-timeout 5 "$REST_EXPORTER_URL/metrics" > "$METRICS_FILE" 2>/dev/null
+    local METRICS_FILE="$METRICS_DIR/rest_metrics.txt"
+    curl -fsS --connect-timeout 5 --max-time 10 "$REST_EXPORTER_URL/metrics" > "$METRICS_FILE" 2>/dev/null
 
     if [ ! -s "$METRICS_FILE" ]; then
         err "Could not fetch metrics from REST exporter"
@@ -1020,10 +1155,10 @@ verify_metrics() {
     for metric in "${EXPECTED_METRICS[@]}"; do
         if grep -q "^${metric}" "$METRICS_FILE"; then
             echo -e "${GREEN}✓${NC} $metric"
-            ((PASS++))
+            ((++PASS))
         else
             echo -e "${RED}✗${NC} $metric (missing)"
-            ((FAIL++))
+            ((++FAIL))
         fi
     done
 
@@ -1044,6 +1179,7 @@ verify_metrics() {
         log "All core metrics verified!"
     else
         warn "Some metrics missing. Ensure slurmrestd is running and jobs are active."
+        return 1
     fi
 }
 
@@ -1079,72 +1215,84 @@ show_status() {
 # Cleanup
 # =============================================================================
 cleanup() {
-    section "Cleaning up test data"
+    section "Cleaning up recorded test jobs and reservations"
+    local job_id user job_name queue row_id row_user row_name safe
+    local reservation start node users details failed=0
+    local command_prefix=()
 
-    log "Cancelling jobs from users: $TEST_USERS"
-    for user in $TEST_USERS; do
-        scancel -u "$user" 2>/dev/null || true
-    done
+    if [[ -f "$STATE_DIR/jobs" ]]; then
+        while IFS='|' read -r job_id user job_name; do
+            if [[ ! $job_id =~ ^[0-9]+$ || -z $user || $job_name != smtest_* ]]; then
+                warn "Ignoring invalid job record in $STATE_DIR/jobs"
+                continue
+            fi
+            if ! queue=$(LC_ALL=C squeue --array -h -j "$job_id" -o '%i|%u|%j' 2>&1); then
+                if [[ $queue == *"Invalid job id specified"* ]]; then
+                    continue
+                fi
+                warn "Cannot verify job $job_id; leaving it untouched"
+                failed=1
+                continue
+            fi
+            [[ -n $queue ]] || continue
+            safe=true
+            while IFS='|' read -r row_id row_user row_name; do
+                if [[ ( $row_id != "$job_id" && $row_id != "${job_id}_"* ) ||
+                      $row_user != "$user" || $row_name != "$job_name" ]]; then
+                    safe=false
+                fi
+            done <<< "$queue"
+            if [[ $safe != true ]]; then
+                warn "Job $job_id no longer matches its recorded identity; leaving it untouched"
+                continue
+            fi
+            command_prefix=()
+            if [[ $user != "$(id -un)" ]]; then
+                command_prefix=(sudo -n -u "$user")
+            fi
+            if ! "${command_prefix[@]}" scancel "$job_id"; then
+                warn "Failed to cancel recorded job $job_id"
+                failed=1
+            fi
+        done < "$STATE_DIR/jobs"
+    fi
 
-    log "Deleting reservation $RESERVATION_NAME if present..."
-    scontrol delete reservation="$RESERVATION_NAME" 2>/dev/null || true
+    if [[ -f "$STATE_DIR/reservations" ]]; then
+        while IFS='|' read -r reservation start node users; do
+            [[ -n $reservation && -n $start && -n $node && -n $users ]] || continue
+            if ! details=$(LC_ALL=C scontrol show reservation "$reservation" -o 2>&1); then
+                if [[ $details == "Reservation $reservation not found" ]]; then
+                    continue
+                fi
+                warn "Cannot verify reservation $reservation; leaving it untouched"
+                failed=1
+                continue
+            fi
+            if [[ " $details " == *" ReservationName=$reservation "* &&
+                  " $details " == *" StartTime=$start "* &&
+                  " $details " == *" Nodes=$node "* &&
+                  " $details " == *" Users=$users "* ]]; then
+                if ! scontrol delete reservation="$reservation"; then
+                    warn "Failed to delete recorded reservation $reservation"
+                    failed=1
+                fi
+            else
+                warn "Reservation $reservation no longer matches its recorded identity; leaving it untouched"
+            fi
+        done < "$STATE_DIR/reservations"
+    fi
 
-    log "Removing job scripts..."
-    rm -rf "$JOB_SCRIPT_DIR"
-
-    log "Cleanup complete"
+    log "Generated scripts and accounting objects are retained for manual review"
+    log "Recorded state: $STATE_DIR"
+    return "$failed"
 }
 
 # =============================================================================
 # Undo Setup - Remove test accounts from Slurm (keeps users)
 # =============================================================================
 undo_setup() {
-    section "Removing test accounts from Slurm"
-
-    # Cancel any running jobs from test users first
-    log "Cancelling jobs from users: $TEST_USERS"
-    for user in $TEST_USERS; do
-        scancel -u "$user" 2>/dev/null || true
-    done
-
-    log "Deleting reservation $RESERVATION_NAME if present..."
-    scontrol delete reservation="$RESERVATION_NAME" 2>/dev/null || true
-
-    # Remove user associations from test accounts
-    log "Removing user associations from test accounts..."
-    local all_accounts=("training" "inference" "ml" "benchmark" "simulation" "hpc" "data" "analytics" "ai" "engineering" "research")
-    for user in $TEST_USERS; do
-        for account in "${all_accounts[@]}"; do
-            sudo sacctmgr -i delete user name="$user" account="$account" 2>/dev/null || true
-        done
-    done
-
-    # Remove Level 3 accounts (projects) - must remove children before parents
-    log "Removing Level 3 accounts (projects)..."
-    for acct in training inference benchmark simulation; do
-        sudo sacctmgr -i delete account name="$acct" 2>/dev/null || true
-    done
-
-    # Remove Level 2 accounts (sub-teams)
-    log "Removing Level 2 accounts (sub-teams)..."
-    for acct in ml infra hpc devops data analytics; do
-        sudo sacctmgr -i delete account name="$acct" 2>/dev/null || true
-    done
-
-    # Remove Level 1 accounts (teams)
-    log "Removing Level 1 accounts (teams)..."
-    for acct in ai engineering research; do
-        sudo sacctmgr -i delete account name="$acct" 2>/dev/null || true
-    done
-
-    log "Slurm test accounts removed"
-    echo ""
-    echo "=== Remaining Accounts ==="
-    sacctmgr show account format=Account%20,ParentName%15 2>/dev/null
-
-    echo ""
-    echo "=== Remaining Users ==="
-    sacctmgr show user format=User%15,Account%20 2>/dev/null
+    cleanup
+    warn "Shared Slurm accounts and user associations cannot be safely identified for automatic removal; review them manually"
 }
 
 # =============================================================================
@@ -1156,7 +1304,7 @@ run_full_test() {
     setup_accounts
     setup_users
     submit_jobs
-    create_reservation
+    log "Reservation tests are separate (--create-reservation); full-test leaves nodes available for its jobs"
 
     log "Waiting 30 seconds for jobs to start..."
     sleep 30
@@ -1182,28 +1330,51 @@ Options:
     --submit-jobs       Submit test jobs (CPU + GPU) as different users
     --submit-cpu-jobs   Submit CPU-only jobs
     --submit-gpu-jobs   Submit GPU-intensive jobs only (maximize utilization)
-    --gpus-per-node N   GPUs available per node for generated jobs (default: 8)
+    --gpus-per-node N   GPUs/node, or auto (default: detect selected partition)
+    --cpus-per-task N   CPUs per task for generated jobs (default: 1)
+    --mem-mb N          Memory per node in MiB (default: 1024)
+    --job-seconds N     GPU workload / requeue sample seconds (default: 90)
+    --partition NAME   Select partition (default: compute)
+    --account NAME     Account for accounting acceptance jobs (default: training)
+    --show-resources   Report the selected partition's resource profile
+    --accounting-tests Submit isolated acceptance jobs and verify their DB records
+    --mysql-defaults-file PATH  MySQL client credentials file (mode 0600)
+    --database NAME    Monitoring database (default: slurm_jobs)
+    --timeout N        Acceptance deadline in seconds (default: 1800)
+    --connection-window N  Observe session release for N seconds (default: 90)
+    --preempted-job ID  Read-only verification of an existing PREEMPTED job
+    --node-fail-job ID  Read-only verification of an existing NODE_FAIL job
+    --require-state-tests  Fail unless both fault-state jobs are supplied
     --generate-history  Submit many jobs to build historical data
     --create-reservation Create test reservation (requires Slurm admin)
     --check-metrics     Check exporter metrics endpoints
     --verify-metrics    Verify expected metrics are present
     --show-status       Show current Slurm cluster status
-    --cleanup           Cancel jobs and cleanup test files
-    --undo-setup        Remove test accounts from Slurm
+    --cleanup           Cancel recorded jobs and remove verified test reservations
+    --undo-setup        Run cleanup; retain shared accounts and associations
     --full-test         Run complete test cycle
     --all               Alias for --full-test
     --help, -h          Show this help message
 
 Environment Variables:
-    CLUSTER             Slurm cluster name (auto-detected)
+    CLUSTER             Legacy label; submissions use the current Slurm configuration
     REST_EXPORTER_URL   REST exporter URL (default: http://localhost:9901)
     JOB_EXPORTER_URL    Job exporter URL (default: http://localhost:9902)
     TEST_PARTITION      Partition for test jobs (default: compute)
     TEST_USER           Primary test user (default: current user)
     TEST_USERS          Space-separated users for jobs (default: TEST_USER)
                         Example: TEST_USERS="ubuntu alice bob"
-    GPUS_PER_NODE       GPUs available per node (default: 8; CLI overrides)
-    RESERVATION_NAME    Test reservation name (default: test_resv)
+    GPUS_PER_NODE       GPUs per node (default: auto; CLI overrides)
+    TEST_CPUS_PER_TASK CPUs per task (default: 1)
+    TEST_MEM_MB         Memory per node in MiB (default: 1024)
+    GPU_JOB_SECONDS     GPU workload / requeue sample seconds (default: 90)
+    JOB_SCRIPT_DIR      Generated scripts directory (default: /tmp/slurm_test_jobs)
+    JOB_LOG_DIR         Existing worker log directory (default: /tmp)
+    MYSQL_DEFAULTS_FILE MySQL credentials file for accounting tests
+    TEST_ACCOUNT        Existing account for accounting tests (default: training)
+    EXPORTER_DB_USER    Database account used by exporters (default: slurm_exporter)
+    RESERVATION_NAME    Test reservation name (default: unique per invocation)
+    SLURM_EXPORTER_TEST_STATE_DIR  Recorded legacy test resources (default: ~/.slurm-exporter-tests/legacy)
 
 Examples:
     # Setup accounts and add ubuntu user to all accounts
@@ -1218,8 +1389,11 @@ Examples:
     # Submit GPU-heavy workload only
     $0 --gpus-per-node 4 --submit-gpu-jobs
 
-    # Submit on a VM with two GPUs
-    $0 --submit-gpu-jobs --gpus-per-node=2
+    # Single-GPU VM resource-safe smoke workloads (PyTorch/CUDA required)
+    $0 --partition compute --gpus-per-node 1 --submit-gpu-jobs
+
+    # Verify accounting collection after deployment
+    $0 --partition compute --account training --mysql-defaults-file ~/.slurm-monitoring.cnf --accounting-tests
 
     # Use multiple users (must exist on all nodes)
     TEST_USERS="ubuntu alice bob" $0 --setup-users --submit-jobs
@@ -1260,7 +1434,7 @@ if [ $# -eq 0 ]; then
 fi
 
 # Parse the GPU node size before executing actions so option order does not matter.
-parse_gpus_per_node_option "$@" || exit 1
+parse_resource_options "$@" || exit 1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -1282,10 +1456,16 @@ while [ $# -gt 0 ]; do
         --submit-gpu-jobs)
             submit_gpu_jobs
             ;;
-        --gpus-per-node)
+        --gpus-per-node|--cpus-per-task|--mem-mb|--job-seconds|--partition|--account|--mysql-defaults-file|--database|--timeout|--connection-window|--preempted-job|--node-fail-job)
             shift
             ;;
-        --gpus-per-node=*)
+        --gpus-per-node=*|--cpus-per-task=*|--mem-mb=*|--job-seconds=*|--partition=*|--account=*|--mysql-defaults-file=*|--database=*|--timeout=*|--connection-window=*|--preempted-job=*|--node-fail-job=*|--require-state-tests)
+            ;;
+        --show-resources)
+            detect_resources
+            ;;
+        --accounting-tests|--pr1095-tests)
+            run_accounting_tests
             ;;
         --generate-history)
             generate_history

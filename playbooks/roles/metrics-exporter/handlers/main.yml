@@ -13,6 +13,9 @@
     daemon_reload: true
     enabled: true
     state: restarted
+  when: not dcgm_exporter_setup_failed | default(false) | bool
+  # A service restart must not fail normal node configuration; repair remains strict.
+  ignore_errors: "{{ not dcgm_exporter_strict | default(false) | bool }}"
 
 - name: Restart otelcol agent
   become: true

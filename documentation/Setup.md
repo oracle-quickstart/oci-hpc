@@ -2,6 +2,16 @@
 
 This page describes the stack configuration options needed to deploy and customize an OCI HPC cluster.
 
+## Deployment version
+
+After deployment, `/config/etc/manifest.yaml` on the controller records the Stack
+version, source revision, release tag, and deployment time.
+
+GitHub ZIP downloads include source metadata; Terraform reads Git metadata locally
+when deploying from a checkout. If you modify the source before
+deployment, uncomment `version` in `etc/manifest.yaml` and give it a descriptive
+value, such as `3.3.0+custom-fix`.
+
 ## Cluster Configuration
 
 ### Public SSH key
@@ -53,17 +63,31 @@ Uncheck if current user belongs to non default identity domain.
 
 Non-default identity domain OCID for the user.
 
-### Gov or Defense cloud region
+### Function archive
 
-If checked, specifies this deployment is occurring in a government or defense cloud region. Leave unchecked for commercial regions.
+In commercial regions, the serverless function is deployed from a code archive stored in Object Storage. The stack uses a prebuilt archive URL, object path, and SHA-256 checksum; it does not require OCIR, Docker registry credentials, or an auth token.
 
-### Point to an existing public OCIR in the region
+### Gov Cloud container Function
 
-Commercial regions: keep enabled to pull the published OCI-HPC image from public OCIR (no auth token needed), uncheck to rebuild and push your own image (if unsure, keep checked). Gov/air-gapped regions: Make sure this is unchecked for the stack to mirror the public image into your tenancy using a token.
+Enable **Gov Cloud container Function** (`is_gov_cloud = true`) while code-only
+Functions are unavailable in Gov Cloud. The stack creates a private OCIR
+repository and a Functions application, copies the published amd64 image from
+IAD into the repository, and deploys the Function from that copy. Archive
+downloads, archive buckets, and archive objects are disabled in this mode.
 
-### Use existing auth token
+Create an auth token before deployment, then provide `gov_ocir_username` and
+`gov_ocir_auth_token`. The username is the token owner's full OCIR login,
+including the tenancy namespace and identity domain when applicable. The token
+owner needs permission to push images to the target repository; the identity
+running Terraform needs permission to create the repository and application.
+The stack does not create or delete the user-supplied token.
 
-Use an auth token you already created (OCI limits users to two active tokens). Needed when rebuilding your own image or when mirroring into Gov/air-gapped regions; ignored when simply pulling the public image in commercial regions.
+The Terraform execution environment, including the Resource Manager job, needs
+Podman and network access to both `iad.ocir.io` and the destination Gov OCIR.
+The repository and its IAM policy are defined in `function_gov.tf`. When
+`create_policies = true`, the stack grants Functions read access to that
+repository; otherwise create that policy manually as described in
+[Prerequisites](Prerequisites.md#iam-policies-for-runtime).
 
 ## Controller Node Options
 
@@ -77,7 +101,10 @@ There are possibly up to 4 management nodes:
 * Monitoring: monitoring tasks dedicated node (Prometheus, Grafana)
 * Controller backup: for High Availability purpose (requires the File Storage Service to host a slurm MySQL HeatWave database)
 
-Supported custom images are Oracle Linux 8, Oracle Linux 9, Ubuntu 22.04, and Ubuntu 24.04. Oracle Linux 8 is deprecated and will be phased out in a future release. Username must be changed accordingly (default is `opc` for Oracle Linux, `ubuntu` for Ubuntu).
+Supported custom images are Oracle Linux 9, Ubuntu 22.04, and Ubuntu 24.04.
+Username must be changed accordingly (default is `opc` for Oracle Linux, `ubuntu` for Ubuntu).
+
+This Stack version no longer supports Oracle Linux 8 provisioning.
 
 Select a custom image already imported into the selected compartment, or import an image by providing an HTTPS URI, including an Object Storage pre-authenticated request (PAR).
 
@@ -143,10 +170,10 @@ Stack-created File Storage Service resources are protected from accidental delet
 
 The optional File Storage settings below now apply only to additional shared storage. They can be used to place `/home` on FSS and can also be used at the same time to mount a separate generic NFS/FSS export such as `/fss`.
 
-For an `existing` FSS, simply provide the required information (address, mounting path, credentials).
+For an `existing` FSS, provide the server hostname or IP in `nfs_source_host`, along with the export and local mount paths.
 
 > [!WARNING]
-> Existing FSS/NFS settings are only used for optional extra mounts. They do not replace the stack-managed `/config` filesystem. If you provide a hostname in `Existing NFS server IP`, that hostname must resolve correctly inside the VCN or private DNS environment used by the cluster. If you provide an IP address directly, no extra DNS record is required.
+> Existing FSS/NFS settings do not replace the stack-managed `/config` filesystem. If you provide a hostname in `NFS server hostname or IP`, that hostname must resolve correctly inside the VCN or private DNS environment used by the cluster. If you provide an IP address directly, no extra DNS record is required.
 
 For a `new` FSS, you can either create dedicated mount targets for the optional extra FSS or set the number of dedicated FSS mount targets to `0` to reuse the stack-managed `/config` mount target and save resources. Reusing the `/config` mount target is appropriate for small clusters and test environments, but the optional extra FSS then shares mount-target bandwidth with `/config`.
 
@@ -173,7 +200,8 @@ This option creates a bucket and mounts it on all the nodes as a filesystem usin
 #### Shared home folder
 
 By default, the `home` folder is located on the NFS shared between all nodes from the controller node. User has the possibility to use a Filesystem Service (FSS) to share the home directory as well to keep working if the controller node goes down.
-User can either create a new FSS (be aware that it will be destroyed with the stack) or use an existing one (Mount Target, path, etc. will be required). If an existing FSS is used, /home should not be used as a mount point. The stack will take care of creating a `$nfsshare/home` directory and mounting it at `/home` after copying all the appropriate files. 
+
+The filesystem must be in the cluster Availability Domain. The stack creates a `/home` export on its `/config` mount target and mounts the filesystem root directly at `/home`. Existing HOME contents are preserved. Image-specific dotfiles will not be copied into the shared home directories.
 
 ## Network Options
 

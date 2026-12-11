@@ -1,13 +1,13 @@
 ---
 packages_list:
   all:
-    - clustershell
     - bash-completion
     - make
     - pssh
     - pdsh
-  ol:
-    - python3-oci-cli
+    - python3-distro
+    - python3-requests
+  ol: []
   ubuntu:
     - python3-openssl
     - python3-cryptography

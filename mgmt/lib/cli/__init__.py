@@ -1,7 +1,7 @@
 import pkgutil
 from importlib import import_module
 
-from .helpers import click_filter_nodes
+from .helpers import NodeSelectionMode, click_filter_nodes
 
 """
 To add a new Click subcommand, create a module (either a single file or a
@@ -36,4 +36,4 @@ for modinfo in pkgutil.iter_modules(__path__):
     except AttributeError:
         pass
 
-__all__ = ["click_filter_nodes", "subcommands"]
+__all__ = ["NodeSelectionMode", "click_filter_nodes", "subcommands"]

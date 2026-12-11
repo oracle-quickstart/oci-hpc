@@ -73,10 +73,10 @@
     - groups['slurm_backup'] | length > 0
 
 - block:
-    - name: Copy cluster-ca.crt to /config/key
+    - name: Copy cluster-ca.crt to /config/etc/keys
       ansible.builtin.copy:
         src: "{{ ssl_cert_path }}/cluster-ca.crt"
-        dest: /config/key
+        dest: /config/etc/keys
         owner: root
         group: root
         mode: "0644"

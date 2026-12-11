@@ -2,7 +2,10 @@
 node_exporter: "{{ ansible_facts['oci_versions'].metrics_exporter.node_exporter.version }}"
 cpu_ports: 9100
 metrics_exporter_shared_path: "{{ thirdparty_arch_path }}/metrics-exporter"
+dcgm_exporter_install_method: package
+dcgm_exporter_strict: false
 metrics_exporter_install_dir: /opt/oci-hpc/metrics_exporter
+metrics_exporter_nvlink_interval_seconds: 60
 
 metrics_exporter_lustre_port: 9718
 metrics_exporter_lustre_mount_path: "{{ lfs_target_path | default('/mnt/lfs') }}"

@@ -30,12 +30,12 @@ g.dashboard.new('Cluster Level Metrics')
     ),
     statPanel(
       'Total GPUs',
-      'sum(max by (instance) (DCGM_FI_DEV_COUNT))',
+      'sum(node_gpu_expected_count{cluster_name=~"$cluster_name"})',
       {w:4, h:4, x:8, y:0}
     ),    
     statPanel(
-      'Healthy GPUs',
-      'sum by (cluster_name) (gpu_available_count{cluster_name=~"$cluster_name"})',
+      'Detected GPUs',
+      'sum by (cluster_name) (node_gpu_detected_count{cluster_name=~"$cluster_name"})',
       {w:4, h:4, x:8, y:0}
     ),
   */

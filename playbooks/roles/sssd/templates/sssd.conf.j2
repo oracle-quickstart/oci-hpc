@@ -1,7 +1,9 @@
 [sssd]
 
 config_file_version = 2
+{% if not (ansible_facts['distribution'] == 'Ubuntu' and ansible_facts['distribution_version'] == '26.04') %}
 services = nss, pam
+{% endif %}
 domains = cluster
 
 [nss]

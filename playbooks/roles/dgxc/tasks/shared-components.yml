@@ -49,6 +49,8 @@
     repo: "{{ dgxc_repo }}"
     dest: "{{ dgxc_repo_path }}"
     version: "{{ dgxc_tag }}"
+    depth: 1
+    single_branch: true
     update: true
 
 - name: Configure Git LFS for DGXC repository
@@ -77,7 +79,7 @@
 - name: Ensure DGXC Python version is available through uv
   ansible.builtin.command:
     argv:
-      - "{{ uv_wrapper_path }}"
+      - /opt/oci-hpc/bin/uv
       - python
       - install
       - "{{ dgxc_python_version }}"
@@ -86,7 +88,7 @@
 - name: Create DGXC installer Python venv
   ansible.builtin.command:
     argv:
-      - "{{ uv_wrapper_path }}"
+      - /opt/oci-hpc/bin/uv
       - venv
       - --python
       - "{{ dgxc_python_version }}"
@@ -95,38 +97,22 @@
     creates: "{{ dgxc_venv_path }}/bin/python"
 
 # DGXC CLIs can invoke `uv` from inside their venv. Keep that lookup pointed at
-# the cluster-managed uv install instead of installing a separate uv binary.
-- name: Install DGXC uv shim into venv
+# the node-local binary.
+- name: Link node-local uv into DGXC venv
   become: true
-  ansible.builtin.copy:
+  ansible.builtin.file:
+    src: /opt/oci-hpc/bin/uv
     dest: "{{ dgxc_venv_path }}/bin/uv"
+    state: link
+    force: true
+    follow: false
     owner: "{{ cluster_admin_user }}"
     group: "{{ cluster_admin_user }}"
-    mode: "0755"
-    content: |
-      #!/usr/bin/env bash
-      set -euo pipefail
-
-      dgxc_venv_bin="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-      source /config/bin/setup_environment.sh
-      uv_bin="${UV_INSTALL_DIR}/uv"
-
-      if [[ ! -x "${uv_bin}" ]]; then
-        source "${UV_INSTALL_DIR}/env"
-        PATH=":${PATH:-}:"
-        PATH="${PATH//:${dgxc_venv_bin}:/:}"
-        PATH="${PATH#:}"
-        PATH="${PATH%:}"
-        export PATH
-        uv_bin="$(command -v uv)"
-      fi
-
-      exec "${uv_bin}" "$@"
 
 - name: Install DGXC CLIs into venv
   ansible.builtin.command:
     argv:
-      - "{{ uv_wrapper_path }}"
+      - /opt/oci-hpc/bin/uv
       - pip
       - install
       - --python

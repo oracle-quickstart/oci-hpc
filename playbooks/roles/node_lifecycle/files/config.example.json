@@ -1,0 +1,16 @@
+{
+  "source_id": "REPLACE-WITH-STABLE-UNIQUE-CLUSTERDB-ID",
+  "source": {
+    "host": "127.0.0.1",
+    "user": "lifecycle_export",
+    "password": "REPLACE",
+    "database": "clusterDB"
+  },
+  "destination": {
+    "host": "REPLACE-WITH-MANAGED-MYSQL-PRIVATE-IP",
+    "port": 3306,
+    "user": "lifecycle_writer",
+    "password": "REPLACE",
+    "database": "node_history"
+  }
+}

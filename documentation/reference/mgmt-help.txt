@@ -7,6 +7,7 @@ Usage: manage.py [OPTIONS] COMMAND [ARGS]...
   CLI for managing your cluster.
 
 Options:
+  --version                       Show the version and exit.
   --config FILE                   Path to config file (INI). Can also be set
                                   via MGMT_CONFIG.
   --debug / --no-debug            Enable debug log output (overrides config).
@@ -67,13 +68,13 @@ Usage: manage.py clusters add [OPTIONS] COMMAND [ARGS]...
 
     - node: Add compute nodes to a cluster
 
-    - memory-fabric: Add nodes to a memory fabric
+    - memory-fabric: Create a GMC on each selected GMF in an existing cluster
 
 Options:
   --help  Show this message and exit.
 
 Commands:
-  memory-fabric  Add nodes to a memory fabric.
+  memory-fabric  Create a GMC on each selected GMF in an existing cluster.
   node           Add compute nodes to a cluster.
 
 =======================================
@@ -81,7 +82,7 @@ Commands:
 =======================================
 Usage: manage.py clusters add memory-fabric [OPTIONS]
 
-  Add nodes to a memory fabric.
+  Create a GMC on each selected GMF in an existing cluster.
 
   Example:
 
@@ -122,8 +123,8 @@ Options:
                         all Compute clusters with the cluster name.
   --instancetype TEXT   Instance type for the nodes; will use one from the
                         existing node if not specified
-  --targetsize INTEGER  Target size for the memory cluster, default to 18 if
-                        tenancy is whitelisted, use 0 to deactivate
+  --targetsize INTEGER  GMC scaling target. Defaults to 18. Use 0 to omit the
+                        scale config.
   --minimum-gmc-size, --minimum_gmc_size INTEGER
                         Only use GPU memory fabrics with at least this many
                         AVAILABLE hosts
@@ -164,8 +165,7 @@ Usage: manage.py clusters create [OPTIONS]
   # Create a GPU cluster with memory fabric
 
   mgmt clusters create --count 2 --cluster mycluster --instancetype
-  BM.GPU.GB200.4 --fabric ocid1.fabric.oc1..xxxx --targetsize 18 --names
-  node01,node02
+  BM.GPU.GB200.4 --fabric ocid1.fabric.oc1..xxxx --targetsize 18
 
   mgmt clusters create --cluster mycluster --instancetype BM.GPU.GB300.4
   --all --targetsize 18
@@ -198,8 +198,8 @@ Options:
   --memorycluster TEXT  Name used for the memory cluster fabric, default will
                         be cluster_xxxxx with xxxxx the last 5 character of
                         the fabric ocid
-  --targetsize INTEGER  Target size for the memory cluster scale config, use 0
-                        to deactivate
+  --targetsize INTEGER  GMC scaling target. Defaults to 18. Use 0 to omit the
+                        scale config.
   --minimum-gmc-size, --minimum_gmc_size INTEGER
                         Only use GPU memory fabrics with at least this many
                         AVAILABLE hosts
@@ -256,9 +256,11 @@ Options:
 Commands:
   create  Create Configuration.
   delete  Delete Configuration.
-  get     Get information about the configuration.
-  list    List Configuration based on role, partition, or shape.
+  export  Export an importable queues document for configurations create...
+  get     Get information about a configuration.
+  list    List configurations using shared table and machine-readable...
   update  Update Configuration
+
 
 =======================================
  HELP FOR : mgmt configurations create
@@ -310,33 +312,68 @@ Options:
   --help                Show this message and exit.
 
 =======================================
+ HELP FOR : mgmt configurations export
+=======================================
+Usage: manage.py configurations export [OPTIONS]
+
+  Export an importable queues document for configurations create from-file.
+
+Options:
+  --format [yaml|json]        [default: yaml]
+  --output_file FILENAME      Export destination; defaults to stdout.
+  --partition TEXT            Select this partition.
+  --role [compute|login|all]  [default: all]
+  --shape TEXT                Select this shape.
+  --help                      Show this message and exit.
+
+
+=======================================
  HELP FOR : mgmt configurations get
 =======================================
 Usage: manage.py configurations get [OPTIONS]
 
-  Get information about the configuration.
+  Get information about a configuration.
 
 Options:
-  --name TEXT  Get configuration name.  [required]
-  --help       Show this message and exit.
+  --name TEXT                     [required]
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: node]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: ALL]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt configurations list
 =======================================
 Usage: manage.py configurations list [OPTIONS]
 
-  List Configuration based on role, partition, or shape.
+  List configurations using shared table and machine-readable formats.
 
 Options:
-  --format [tabular|json|yaml]  Output format  [default: tabular]
-  --output_file TEXT            Name of the output file.
-  --partition TEXT              Get all configurations in that defined
-                                partition.
-  --role [compute|login|all]    Get all configurations for compute or login.
-                                [default: all]
-  --shape TEXT                  Get all configurations with a particular
-                                shape.
-  --help                        Show this message and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: tabular]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: DEFAULT]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --partition TEXT                Select this partition.
+  --role [compute|login|all]      [default: all]
+  --shape TEXT                    Select this shape.
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt configurations update
@@ -489,8 +526,19 @@ Usage: manage.py fabrics list [OPTIONS]
   List all fabrics for nodes.
 
 Options:
-  --full                          Get full information about the node.
-  --rack-state, --filter [AVAILABLE|UNAVAILABLE|OCCUPIED]
+  --full                          Show the replacement command and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: tabular]
+  --columns TEXT                  Comma-separated columns or tagged groups; ALL,
+                                  DEFAULT, HIDDEN, LIST; +/- to add/remove.
+                                  [default: DEFAULT]
+  --sort TEXT                     Comma-separated sort columns (ascending; nulls
+                                  last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --rack-state, --filter [available|unavailable|occupied]
                                   Only show fabrics with racks in this state.
   --help                          Show this message and exit.
 
@@ -539,15 +587,25 @@ Options:
 =======================================
 Usage: manage.py images list [OPTIONS]
 
-  List Configuration based on role, partition, or shape.
+  List custom images, optionally restricted to images used by nodes.
 
 Options:
-  --format [tabular|json|yaml]  Output format  [default: tabular]
-  --used                        Only show currently used images.  [default:
-                                False]
-  --compartment TEXT            Specify compartment OCID if not controller
-                                compartment
-  --help                        Show this message and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: tabular]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: DEFAULT]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --used                          Only show currently used images.
+  --compartment TEXT              Specify compartment OCID if not controller
+                                  compartment
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt login
@@ -700,15 +758,20 @@ Options:
   --help  Show this message and exit.
 
 Commands:
+  add-dns-entry      Add or update DNS A record for a single node or IP...
   boot-volume-swap   Boot Volume Swap one or more nodes.
+  console-history    Get console history output for one or more nodes.
+  delete-dns-entry   Delete a DNS A record by hostname.
   get                Get information about nodes.
-  healthchecks       Tag nodes as unhealthy.
-  list               List nodes with various filters and formats Example:
+  healthchecks       Run healthchecks on given nodes.
+  list               List nodes with filters, selectable columns, and...
   reboot             Reboot one or more nodes.
   reconfigure        Rerun the cloud-init script on the nodes.
   tag                Tag nodes as unhealthy.
   tag-and-terminate  Tag and Terminate nodes.
   terminate          Terminate nodes.
+  topology           Display the RDMA topology tree for the selected nodes.
+
 
 =======================================
  HELP FOR : mgmt nodes boot-volume-swap
@@ -757,66 +820,122 @@ Options:
   --help  Show this message and exit.
 
 Commands:
-  any      Default: Get info by serial, IP, OCID, or hostname.
-  ids      Get information about a node by ID.
-  ips      Get information about a node by IP.
-  names    Get information about a node by host name.
-  serials  Get information about a node by serial number.
+  any      Get nodes by serial, IP, OCID, hostname, or OCI name (the...
+  ids      Get nodes by OCID.
+  ips      Get nodes by IP address.
+  names    Get nodes by hostname.
+  serials  Get nodes by serial number.
+
 
 =======================================
  HELP FOR : mgmt nodes get any
 =======================================
 Usage: manage.py nodes get any [OPTIONS] IDENTIFIERS
 
-  Default: Get info by serial, IP, OCID, or hostname.
+  Get nodes by serial, IP, OCID, hostname, or OCI name (the default).
 
 Options:
-  --format [node|csv|json]  Output format  [default: node]
-  --help                    Show this message and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: node]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: ALL]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt nodes get ids
 =======================================
 Usage: manage.py nodes get ids [OPTIONS] IDS
 
-  Get information about a node by ID.
+  Get nodes by OCID.
 
 Options:
-  --format [node|csv|json]  Output format  [default: node]
-  --help                    Show this message and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: node]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: ALL]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt nodes get ips
 =======================================
 Usage: manage.py nodes get ips [OPTIONS] IPS
 
-  Get information about a node by IP.
+  Get nodes by IP address.
 
 Options:
-  --format [node|csv|json]  Output format  [default: node]
-  --help                    Show this message and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: node]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: ALL]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt nodes get names
 =======================================
 Usage: manage.py nodes get names [OPTIONS] NAMES
 
-  Get information about a node by host name.
+  Get nodes by hostname.
 
 Options:
-  --format [node|csv|json]  Output format  [default: node]
-  --help                    Show this message and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: node]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: ALL]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt nodes get serials
 =======================================
 Usage: manage.py nodes get serials [OPTIONS] SERIALS
 
-  Get information about a node by serial number.
+  Get nodes by serial number.
 
 Options:
-  --format [node|csv|json]  Output format  [default: node]
-  --help                    Show this message and exit.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: node]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: ALL]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt nodes healthchecks
@@ -845,42 +964,48 @@ Options:
 =======================================
 Usage: manage.py nodes list [OPTIONS]
 
-  List nodes with various filters and formats   Example:
-
-  # List all nodes in a cluster
-
-  mgmt nodes list --cluster mycluster
-
-  # Lists all node hostnames in a boxed table format without headers, using a
-  fixed width of 30
-
-  mgmt nodes list --columns hostname --style box --no-header --width 30
-
-  # Lists all compute nodes in a json format with all fields
-
-  mgmt nodes list --format json --columns all --fields role=compute
+  List nodes with filters, selectable columns, and shared output formats.
 
 Options:
-  --one-line                      Share the hostnames list in one line (or
-                                  compact output with --json)
-  --cluster TEXT                  List nodes that are part of named cluster.
-  --memory-cluster TEXT           List nodes that are part of named memory
-                                  cluster.
-  --style [lines|box|none]        Table style for tabular output.  [default:
-                                  box]
-  --format [tabular|node|csv|json]
-                                  Output format  [default: tabular]
-  --width INTEGER                 Width of output. [default: detect from
-                                  terminal or COLUMNS env var]
-  --columns TEXT                  Comma separated list of fields to display.
-                                  Also accepts ALL, DEFAULT, SIMPLE (all
-                                  single-line fields), HC (all healthcheck
-                                  fields + simple fields), or LIST (to list
-                                  field names and exit)
-  --no-header                     Do not include header in tabular/csv
-                                  formats.
-  --fields TEXT                   Add a list of fields to filter, Example:
-                                  role=compute,status=running
+  --topology [full|compact|status]
+                                  Show the replacement command and exit.
+  --one-line                      Share the hostnames list in one line
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: tabular]
+  --columns TEXT                  Comma-separated columns or tagged groups; ALL,
+                                  DEFAULT, HIDDEN, LIST; +/- to add/remove.
+                                  [default: DEFAULT]
+  --sort TEXT                     Comma-separated sort columns (ascending; nulls
+                                  last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --cluster CLUSTER               Select nodes in this cluster.
+  --memory-cluster MEMORY_CLUSTER
+                                  Select nodes in this memory cluster.
+  --fields FIELD=VALUE,...        Filter nodes by field=value pairs.
+  --terminated                    Select terminated nodes instead of active
+                                  nodes.
+  --terminated_delay MINUTES      Select nodes terminated in the last N minutes.
+  --help                          Show this message and exit.
+
+=======================================
+ HELP FOR : mgmt nodes topology
+=======================================
+Usage: manage.py nodes topology [OPTIONS]
+
+  Display the RDMA topology tree for the selected nodes.
+
+Options:
+  --mode [compact|status|full]    [default: compact]
+  --cluster CLUSTER               Select nodes in this cluster.
+  --memory-cluster MEMORY_CLUSTER
+                                  Select nodes in this memory cluster.
+  --fields FIELD=VALUE,...        Filter nodes by field=value pairs.
+  --terminated                    Select terminated nodes instead of active
+                                  nodes.
+  --terminated_delay MINUTES      Select nodes terminated in the last N minutes.
   --help                          Show this message and exit.
 
 =======================================
@@ -969,10 +1094,14 @@ Usage: manage.py nodes tag-and-terminate [OPTIONS]
   Tag and Terminate nodes.
 
 Options:
-  --nodes TEXT   Comma separated list of nodes (IP Addresses, hostnames,
-                 OCID's, serials or oci names)
-  --fields TEXT  Fields to filter nodes (e.g., role=compute,status=running)
-  --help         Show this message and exit.
+  --nodes TEXT              Comma-separated node identifiers (IP, hostname,
+                            OCID, serial or OCI name). Supports Slurm ranges.
+  --fields FIELD=VALUE,...  Filter nodes by field=value pairs (e.g.
+                            role=compute,status=running).
+  --preserve-boot-volume    Preserve the boot volume when terminating each node.
+  --force                   Bypass the host-status-tag prerequisite on failure;
+                            may terminate an untagged node.
+  --help                    Show this message and exit.
 
 =======================================
  HELP FOR : mgmt nodes terminate
@@ -982,10 +1111,18 @@ Usage: manage.py nodes terminate [OPTIONS]
   Terminate nodes.
 
 Options:
-  --nodes TEXT   Comma separated list of nodes (IP Addresses, hostnames,
-                 OCID's, serials or oci names)
-  --fields TEXT  Fields to filter nodes (e.g., role=compute,status=running)
-  --help         Show this message and exit.
+  --compute-local-block-id, --local-block-id, --local-block, --localblock TEXT
+                                  Filter all nodes in this compute local block.
+  --nodes TEXT                    Comma-separated node identifiers (IP,
+                                  hostname, OCID, serial or OCI name). Supports
+                                  Slurm ranges.
+  --fields FIELD=VALUE,...        Filter nodes by field=value pairs (e.g.
+                                  role=compute,status=running).
+  --force                         Allow terminating nodes in GPU memory clusters
+                                  selected by --local-block.
+  --preserve-boot-volume          Preserve the boot volume when terminating each
+                                  node. Always wait for pool detachment.
+  --help                          Show this message and exit.
 
 =======================================
  HELP FOR : mgmt recommendations
@@ -1009,7 +1146,19 @@ Usage: manage.py recommendations list [OPTIONS]
   List all the nodes with recommendations.
 
 Options:
-  --healthcheck                   Only show the Healthcheck Recommendations.
+  --format [tabular|node|csv|json|yaml]
+                                  Output format.  [default: tabular]
+  --columns TEXT                  Comma-separated columns or tagged groups;
+                                  ALL, DEFAULT, LIST; +/- to add/remove.
+                                  [default: DEFAULT]
+  --sort TEXT                     Comma-separated sort columns (ascending;
+                                  nulls last).
+  --style [lines|box|none]        Table border style.
+  --no-header                     Omit table/CSV headers.
+  --width INTEGER RANGE           Table width; defaults to terminal width.
+                                  [x>=1]
+  --healthcheck                   Show Healthcheck Recommendations with OCI
+                                  maintenance holds.
   --unreachable                   Only show the unreachable nodes.
   --unconfigured                  Only show the nodes failing to start.
   --unreachable_timeout INTEGER   Timeout in minutes before a node is
@@ -1017,6 +1166,7 @@ Options:
   --unconfigured_timeout INTEGER  Timeout in minutes before a node is
                                   considered unreachable.
   --help                          Show this message and exit.
+
 
 =======================================
  HELP FOR : mgmt recommendations run

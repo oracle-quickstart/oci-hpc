@@ -1,0 +1,127 @@
+---
+# A tag such as 4.5.2-4.8.1 uses exporter package version 4.8.1.
+- name: Initialize package selection
+  ansible.builtin.set_fact:
+    dcgm_exporter_upstream_version: "{{ dcgm_exporter_release_tag | regex_search('[0-9]+\\.[0-9]+\\.[0-9]+$') }}"
+    dcgm_exporter_package_version: ""
+    dcgm_exporter_package_failed: false
+
+- name: Query Ubuntu exporter package versions
+  ansible.builtin.command: apt-cache madison datacenter-gpu-manager-exporter
+  register: dcgm_exporter_package_query
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['distribution'] == 'Ubuntu'
+
+- name: Query Oracle Linux exporter package versions
+  ansible.builtin.command:
+    argv:
+      - dnf
+      - repoquery
+      - --showduplicates
+      - --queryformat
+      - "%{version}-%{release}"
+      - datacenter-gpu-manager-exporter
+  register: dcgm_exporter_rpm_package_query
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['os_family'] == 'RedHat'
+
+# Include the repository revision, such as 4.8.1-1, in the package filename.
+- name: Select the exact exporter package version
+  ansible.builtin.set_fact:
+    dcgm_exporter_package_version: >-
+      {{ ((dcgm_exporter_package_query.stdout | default(''))
+          if ansible_facts['distribution'] == 'Ubuntu'
+          else (dcgm_exporter_rpm_package_query.stdout | default('')))
+         | regex_findall('(?m)(?<![0-9A-Za-z.])' ~ dcgm_exporter_upstream_version
+                         ~ '(?:\.[0-9]+)*-[0-9]+(?=\s|\||$)')
+         | sort | last | default('', true) }}
+  when:
+    - ansible_facts['distribution'] == 'Ubuntu' or ansible_facts['os_family'] == 'RedHat'
+    - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+
+# If NVIDIA has no package, the caller builds the selected source release.
+- name: Report that the selected release needs a source build
+  ansible.builtin.debug:
+    msg: "No NVIDIA package found for {{ dcgm_exporter_release_tag }}; building its source release."
+  when: dcgm_exporter_package_version | length == 0
+
+# Cache the archive once on /config, then extract on the lock owner.
+- name: Extract a published paired exporter package
+  when: dcgm_exporter_package_version | length > 0
+  block:
+    - name: Cache the exporter package on shared storage
+      ansible.builtin.include_role:
+        name: safe_cache
+      vars:
+        safe_cache_url: "{{ dcgm_exporter_package_url }}"
+        safe_cache_dest: "{{ dcgm_exporter_package_cache_path }}"
+
+    - name: Create a local package extraction directory
+      ansible.builtin.tempfile:
+        state: directory
+        path: /var/tmp
+        prefix: dcgm-exporter-package-
+      register: dcgm_exporter_package_directory
+
+    - name: Extract the Ubuntu exporter package
+      ansible.builtin.command:
+        argv:
+          - dpkg-deb
+          - -x
+          - "{{ dcgm_exporter_package_cache_path }}"
+          - "{{ dcgm_exporter_package_directory.path }}"
+      changed_when: true
+      when: ansible_facts['distribution'] == 'Ubuntu'
+
+    - name: Extract the Oracle Linux exporter package
+      ansible.builtin.shell: |
+        set -o pipefail
+        rpm2cpio "$DCGM_EXPORTER_PACKAGE_PATH" | cpio -idm --quiet
+      args:
+        chdir: "{{ dcgm_exporter_package_directory.path }}"
+        executable: /bin/bash
+      environment:
+        DCGM_EXPORTER_PACKAGE_PATH: "{{ dcgm_exporter_package_cache_path }}"
+      changed_when: true
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    # Verify the extracted binary reports the selected release tag.
+    - name: Check the packaged exporter pair
+      ansible.builtin.command: "{{ dcgm_exporter_package_directory.path }}/usr/bin/dcgm-exporter --version"
+      register: dcgm_exporter_package_binary_version
+      changed_when: false
+
+    - name: Require the selected pair from the package
+      ansible.builtin.assert:
+        that:
+          - dcgm_exporter_package_binary_version.stdout is search(dcgm_exporter_version_pattern)
+        fail_msg: "Packaged dcgm-exporter does not report {{ dcgm_exporter_release_tag }}."
+
+    # Other nodes reuse this binary without extracting the package.
+    - name: Publish the verified package binary to the shared cache
+      ansible.builtin.copy:
+        src: "{{ dcgm_exporter_package_directory.path }}/usr/bin/dcgm-exporter"
+        dest: "{{ dcgm_exporter_cached_binary_path }}"
+        remote_src: true
+        mode: "0755"
+        unsafe_writes: false
+
+  rescue:
+    - name: Report that the package failed and source will be built
+      ansible.builtin.debug:
+        msg: "NVIDIA package {{ dcgm_exporter_package_version }} failed; building {{ dcgm_exporter_release_tag }} from source."
+
+    - name: Select source fallback after package failure
+      ansible.builtin.set_fact:
+        dcgm_exporter_package_failed: true
+
+  always:
+    - name: Remove the local package extraction directory
+      ansible.builtin.file:
+        path: "{{ dcgm_exporter_package_directory.path }}"
+        state: absent
+      when:
+        - dcgm_exporter_package_directory is defined
+        - dcgm_exporter_package_directory.path is defined

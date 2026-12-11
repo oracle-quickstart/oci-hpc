@@ -11,7 +11,47 @@ The monitoring stack deployed as part of the HPC deployment primarily consists o
 - Prometheus instance that scrapes metrics from exporters running on nodes and includes recording rules for aggregations used to calculate health.
 - Exporters that run on individual instances. 
 
-![Monitoring Architecture](../images/GPUMonitoring.png)
+![Monitoring Architecture](images/GPUMonitoring.png)
+
+### OCI bare metal host inventory
+
+With cluster monitoring enabled on a dedicated monitoring node,
+`oci-host-exporter` collects customer allocated bare metal hosts from the
+[Host API](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/compute-host.html)
+using instance principal authentication. It queries only the node's region,
+collects every ten minutes, and exposes metrics at `127.0.0.1:9818`.
+Host-detail and firmware requests are spread across the 10-minutes collection
+window; scrapes serve the previous snapshot until collection completes.
+Host API data is already approximately 15 minutes delayed.
+After a service start or restart (including upgrades), the first snapshot can
+take up to ten minutes. Host-list data supplies state, health, and instance
+assignment. Failed host-detail or firmware lookups leave this inventory visible
+with missing metadata; **Collection** turns amber and
+`oci_compute_host_metadata_up` is 0. A failed host-list collection retains the
+previous values for direct Prometheus queries and sets
+`oci_compute_host_collection_up` to 0; Grafana hides capacity until it recovers.
+
+The **OCI Bare Metal Host Inventory** dashboard shows state, health, instance
+assignment, firmware, and recycle configuration. Use the top selectors, click
+counts or inventory values, or hover values to add filters. Open a host OCID
+for details. `SKIP_RECYCLE` means quick recycle is configured. The green
+capacity count requires `AVAILABLE`, `HEALTHY`, and no instance; it does not
+guarantee launch readiness. Health is from the Host API, separate from Slurm.
+Check **Collection** and **Last complete collection** for failures or stale data.
+The dashboard shows the current snapshot, not historical inventory.
+
+For the required tenancy-level permissions and dynamic-group membership, see
+[Prerequisites: OCI bare metal host inventory policies](Prerequisites.md#oci-bare-metal-host-inventory-policies).
+Apply Terraform to update policies on an existing stack when using
+`create_policies = true`.
+
+To troubleshoot on the monitoring node:
+
+```bash
+systemctl status oci-host-exporter
+journalctl -u oci-host-exporter
+curl http://127.0.0.1:9818/metrics
+```
 
 ### Stack Configuration
 
@@ -38,6 +78,41 @@ Slurm and monitoring database deployment options:
 The **local** monitoring backend is not available when Slurm HA is enabled. The local/managed selector is hidden in Resource Manager for HA deployments, and Terraform makes `managed` the effective backend for deployments performed outside the schema UI as well.
 
 When Slurm job monitoring is enabled, Ansible creates the `slurm_jobs` monitoring database, required tables and indexes, and two generated monitoring users. The `slurm_exporter` user is granted `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, and `INDEX` on `slurm_jobs.*`. The `slurm_grafana` user is granted `SELECT` on `slurm_jobs.*`.
+
+#### Job utilization samples
+
+Each compute node's `nvml-exporter` writes a `job_utilization` row per job and
+device about once a minute by default. MySQL-backed GPU metrics support NVIDIA
+GPUs through NVML. The CPU/memory fallback does not measure AMD or Intel GPUs;
+AMD's separate job-labelled Prometheus metrics do not populate this table.
+
+- `gpu_util` is the highest NVML process-lifetime GPU utilization percentage on
+  the device, not an interval reading; it can stay high after a process becomes
+  idle. `gpu_mem_util` is the highest reported process memory activity or peak
+  allocated-memory percentage. A CPU-only row has `gpu_index = -1`. Unavailable
+  NVML readings are `NULL`, and `nvml_gpu_metric_errors_total` counts errors.
+- `cpu_util` is the change in the job cgroup's CPU counter, expressed as a
+  percentage of one core: four saturated cores report about 400%. The first
+  sample and samples after a counter reset are `NULL`.
+- `mem_util_bytes` sums the resident memory of discovered job processes, so
+  shared pages may be counted more than once. `mem_util_percent` is its share of
+  total node memory, not the job's allocation.
+
+After a job ends, the exporter aggregates its samples into `jobs`. A missing
+measurement remains `NULL`; a measured zero stays zero. For `avg_cpu_util`, it
+averages each node's samples, sums the node averages, and divides by the job's
+allocated CPU count. For example, one saturated core in a two-CPU job reports
+about 50%, while the node sample reports about 100%. `jobs.node_list` stays empty
+until Slurm reports an allocation and is updated by newer non-empty evidence.
+
+Array tasks that end without an allocation are stored in accounting history,
+not the allocation-keyed `jobs` table. When an observed task leaves the queue
+without a matching terminal record, the exporter queues its attempt for a
+parent-ID accounting lookup. `slurm_job_reconcile_pending` counts unresolved
+attempts; after seven days they are pruned with a warning and counted in
+`slurm_job_reconcile_pruned_total`. See the
+[accounting ADR](../adr/adr-slurm-monitoring-accounting.md) for identity and
+reconciliation limits.
 
 #### Slurm job monitoring data flow
 
@@ -211,7 +286,7 @@ To validate the controller baseline on an existing cluster, collect a
 representative busy period:
 
 ```bash
-./scripts/service_usage_stats.sh \
+./scripts/monitoring/service_usage_stats.sh \
   --service slurmctld.service \
   --service slurmdbd.service \
   --service mariadb.service \
@@ -219,7 +294,7 @@ representative busy period:
   --interval-seconds 60 \
   --output controller_usage_24h.csv
 
-python3 scripts/controller_baseline_sizing.py \
+python3 scripts/monitoring/controller_baseline_sizing.py \
   --input controller_usage_24h.csv \
   --observed-nodes 16
 ```
@@ -261,7 +336,7 @@ For an existing representative cluster, run the data-driven estimator on the
 monitoring host:
 
 ```bash
-python3 scripts/monitoring_node_sizing.py \
+python3 scripts/monitoring/monitoring_node_sizing.py \
   --environment production-a \
   --target-nodes 128 \
   --retention-days 30
@@ -321,7 +396,7 @@ Additional notes:
 
 To access the Grafana dashboard in the OCI Console, navigate to Resource Manager -> Stacks and select the stack name. On the right-hand side, open the 'Application Information' tab and locate 'Cluster Monitoring Details'; there you will find the Grafana dashboard URL and password. Click the 'Unlock' link next to the hidden password to reveal it. The default Grafana username is `admin`.
 
-![URL and Password](../images/grafana-url-password.png)
+![URL and Password](images/grafana-url-password.png)
 
 When both cluster LDAP and **Enable LDAP for Grafana UI** are enabled during stack deployment, Grafana also accepts the same LDAP username and password used on the controller. If the Grafana LDAP option is left unchecked, Grafana uses local Grafana users only. Local Grafana `admin` access remains available as a break-glass account. To disable Grafana LDAP later on an already deployed cluster, run `scripts/ldap/disable_grafana_ldap.py` on the Grafana host.
 
@@ -348,7 +423,109 @@ Grafana creates the user record automatically on first successful LDAP login.
 
 Once you log in to Grafana, open 'Dashboards' from the left-hand menu to see the list of pre-built dashboards included with the deployment. Always start with the **Command Center** dashboard, which has context-sensitive links to open other dashboards.
 
-![Dashboards](../images/dashboards-main.png)
+![Dashboards](images/dashboards-main.png)
+
+### Node Lifecycle
+
+Fresh deployments with cluster monitoring enabled include **Node Lifecycle**, a Grafana
+table reading the controller's `clusterDB.nodes` and `clusterDB.terminated_nodes`. It shows serial, source, state,
+start/termination dates, date basis, and up/down days. All retained history is selected
+by default. Missing dates fall back to first/last reachable times and are labelled as
+estimates; downtime ends at the next deployment of that serial when known.
+
+The `ClusterDB` datasource and a read-only account restricted to the Grafana host
+are configured automatically. MySQL listens on IPv4 TCP 3306; OCI security lists/NSGs
+must allow the monitoring node to reach the controller on that port. The local Unix
+socket remains available. No host firewall or public MySQL ingress rule is added.
+
+#### Optional: copy history to an existing managed MySQL database
+
+Skip this section if you only need the local dashboard. The exporter is already
+installed on the controller, but does not run until you enable it. You need an
+existing MySQL 8+ destination, its private IP and administrator credentials,
+and connectivity from the controller to that database on TCP 3306.
+Replace every `<PLACEHOLDER>` before running commands and use different passwords
+for the local reader and destination writer.
+
+1. On the controller, connect to the managed database using its private IP:
+
+   ```bash
+   mysql --host=<MANAGED_MYSQL_PRIVATE_IP> --user=<MANAGED_ADMIN> --password
+   ```
+
+   In that session, create the destination database and tables, then its writer:
+
+   ```sql
+   CREATE DATABASE IF NOT EXISTS node_history;
+   USE node_history;
+   SOURCE /opt/oci-hpc/node-lifecycle/managed-schema.sql;
+   CREATE USER 'lifecycle_writer'@'<CONTROLLER_PRIVATE_IP>' IDENTIFIED BY '<WRITER_PASSWORD>';
+   GRANT SELECT, INSERT, UPDATE ON node_history.node_lifecycle TO 'lifecycle_writer'@'<CONTROLLER_PRIVATE_IP>';
+   GRANT SELECT, INSERT, UPDATE ON node_history.node_lifecycle_exports TO 'lifecycle_writer'@'<CONTROLLER_PRIVATE_IP>';
+   ```
+
+   If the account exists, keep its password and run only the GRANT statements.
+   Use a separate read-only account for the customer dashboard.
+
+2. On the controller, connect to its **local database** with `mysql -u root -p`.
+   Ask the cluster administrator for the local database root password (the stack
+   stores it in `/etc/opt/oci-hpc/passwords/mysql/root.txt`). Create the exporter's
+   read-only account and find the local socket path:
+
+   ```sql
+   CREATE USER 'lifecycle_export'@'localhost' IDENTIFIED BY '<LOCAL_READER_PASSWORD>';
+   GRANT SELECT ON clusterDB.nodes TO 'lifecycle_export'@'localhost';
+   GRANT SELECT ON clusterDB.terminated_nodes TO 'lifecycle_export'@'localhost';
+   SHOW VARIABLES LIKE 'socket';
+   ```
+
+   Record the socket path. If the account exists, reuse its password.
+
+3. On the controller, create a private configuration file, then edit it:
+
+   ```bash
+   sudo install -o root -g root -m 0600 /opt/oci-hpc/node-lifecycle/config.example.json \
+     /etc/oci-hpc/node-lifecycle/config.json
+   sudoedit /etc/oci-hpc/node-lifecycle/config.json
+   ```
+
+   Run the copy command only for initial setup; it overwrites an existing config.
+   Set these fields in the JSON file:
+
+   | Field | What to enter |
+   | --- | --- |
+   | `source_id` | A unique name such as `production-cluster-a`. Keep it unchanged for this controller database so repeat uploads update the same records. |
+   | `source` | Replace `"host": "127.0.0.1"` with `"unix_socket": "<SOCKET_PATH_FROM_STEP_2>"`. Keep user `lifecycle_export` and database `clusterDB`; enter the local reader password. |
+   | `destination.host` | The managed MySQL private IP used in step 1. |
+   | `destination.user` / `destination.password` | `lifecycle_writer` and its writer password. |
+   | `destination.database` | `node_history`. |
+
+4. Check that the exporter can read local records without uploading anything:
+
+   ```bash
+   sudo /opt/oci-hpc/venv/bin/python3 /opt/oci-hpc/node-lifecycle/export.py \
+     --config /etc/oci-hpc/node-lifecycle/config.json \
+     --sql /opt/oci-hpc/node-lifecycle/node-lifecycle.sql --dry-run
+   ```
+
+   Continue only after the command succeeds. Run the first upload and inspect its log:
+
+   ```bash
+   sudo systemctl start node-lifecycle-export.service
+   sudo journalctl -u node-lifecycle-export.service --no-pager -n 30
+   ```
+
+   After the log reports `Export committed`, enable daily uploads:
+
+   ```bash
+   sudo systemctl enable --now node-lifecycle-export.timer
+   ```
+
+The exporter uses the dashboard SQL to upload all retained history. Repeat uploads
+update existing records; previously exported history is retained. Durations reflect
+`observed_at`, the collection time. Uploads run daily at 02:00 UTC with up to 15 minutes
+jitter. Later deployments preserve manual enablement. To stop scheduled uploads:
+`sudo systemctl disable --now node-lifecycle-export.timer`.
 
 ### Command Center
 
@@ -359,7 +536,7 @@ The command center is where you get a quick view of **cluster health** to determ
 
 > Keep in mind that this dashboard shows node health; it does not indicate GPU availability for scheduling jobs.
 
-![Command Center](../images/command-center-panels.png)
+![Command Center](images/command-center-panels.png)
 
 ### Context Menus
 
@@ -378,21 +555,21 @@ Host/Node dashboards display one node at a time. Use the Command Center context 
 You can access these menus as shown in the screenshots below.
 
 Cluster Context:
-![Cluster Context Menu](../images/cluster-context.png)
+![Cluster Context Menu](images/cluster-context.png)
 
 Node Context:
-![Node Context Menu](../images/node-context.png)
+![Node Context Menu](images/node-context.png)
 
 ### Alerts
 
-![Alerts](../images/alerts.png)
+![Alerts](images/alerts.png)
 
 The monitoring stack includes pre-built alerts with pre-configured thresholds based on our experience supporting customer clusters. You can add, modify, or remove alerts as needed.
 
 We include several Prometheus recording rules to calculate health scores for GPU nodes.
 
 See screenshots below.
-![Alerts and Recording Rules](../images/alerts-recording-rules.png)
+![Alerts and Recording Rules](images/alerts-recording-rules.png)
 
 ### Subscriptions 
 
@@ -401,16 +578,20 @@ By default, alerts can be delivered to Oracle internal Slack channels. For custo
 To set up a subscription for alerts, locate the alert's OCI Notification Service topic as shown below, then click 'Subscriptions' and 'Create Subscription'. See the example below for adding a Slack webhook to a subscription.
 
 Alert Topic:
-![Alert Topic](../images/alerts-topic.png)
+![Alert Topic](images/alerts-topic.png)
 
 Topic Subscription:
-![Slack Example](../images/subscription.png)
+![Slack Example](images/subscription.png)
 
 In addition to Slack, we support several other subscription delivery methods:
-![Slack Example](../images/subscription-options.png)
+![Slack Example](images/subscription-options.png)
 
 
 ## Operations
+
+The Host API exporter caches successful firmware-name lookups until service
+restart. Restarting also clears its inventory; allow up to ten minutes for the
+first complete snapshot.
 
 ### Systemd 
 
@@ -464,7 +645,30 @@ Prometheus recording rules can be found in `/etc/prometheus/recording_rules.yml`
 For steps to enable monitoring after a cluster has already been deployed, see [Enable Monitoring After Deployment](EnableMonitoringAfterDeployment.md).
 
 That guide covers enabling monitoring on an existing controller-hosted cluster and adding a dedicated monitoring node after the stack has already been deployed.
+
 ## Known issues
+
+### DCGM Exporter version mismatch on existing compute nodes
+
+An NVIDIA GPU image can have DCGM 4.5.2 while the node runs dcgm-exporter 4.8.4. The exporter may repeatedly restart, leaving port 9400 and the metrics endpoint down. The older installer reused a flat `dcgm-exporter.tar.gz` cache and chose a source directory by modification time, so a previously cached release could be installed instead of the one selected for the node's DCGM version.
+
+Deploy the updated playbooks to the shared `/config/playbooks` path. On the controller, repair a small set of affected compute nodes through `mgmt`:
+
+```bash
+mgmt nodes reconfigure --nodes B200-2396,B200-2876 \
+  --action ansible --playbook repair_dcgm_exporter
+```
+
+`mgmt` runs the playbook locally on each selected node. It reads that node's DCGM version, reuses or extracts the paired package binary, or builds the selected release when no matching package exists or its download, extraction, or version check fails. It then applies our service configuration and checks `http://127.0.0.1:9400/metrics`. Review `/config/logs/<hostname>.log` for each selected node before expanding the selection. Normal node configuration warns and continues if exporter setup fails; this repair playbook fails so that an unsuccessful repair is visible. To bypass the package path during diagnosis, force a source rebuild with:
+
+```bash
+mgmt nodes reconfigure --nodes B200-2396 \
+  --action ansible --playbook repair_dcgm_exporter_build
+```
+
+An unreadable DCGM version fails before changing the exporter. If no published pair exists for a valid DCGM version, installation is skipped. A service is stopped only when its full exporter version proves it targets another DCGM version; an unverified image binary reporting only an exporter version is left running.
+
+If repair reports an old `publish.lock` or times out waiting for it, check the compute-node logs for an active exporter package extraction or source build. An already stale lock fails promptly on the next run. Once no node is publishing to that cache directory, run `rmdir <publish.lock path from the error>` on a node with `/config` mounted, then rerun the repair. Do not remove a lock while a build is active. The shared binary is published by an atomic rename, so another node cannot read a partial copy.
 
 ### Grafana public URL resolves to `8.8.8.8`
 

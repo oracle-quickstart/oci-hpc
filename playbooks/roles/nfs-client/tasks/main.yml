@@ -13,7 +13,7 @@
     - ansible_facts['selinux'] is not false
     - ansible_facts['selinux']['status'] == 'enabled'
 
-- name: Wait for other nodes to copy /home/<user> to FSS (including authorized ssh keys)
+- name: Wait for the controller to prepare shared HOME
   ansible.builtin.wait_for:
     path: "{{ nfs_client_marker }}"
     state: present
@@ -21,14 +21,37 @@
     sleep: 5
   when: "nfs_client_marker | default('') | length > 0"
 
+- name: Check whether protected shared home is already mounted
+  become: true
+  ansible.builtin.command: "/usr/bin/findmnt -k -C -n -M {{ local_path | quote }}"
+  register: nfs_client_home_mount
+  changed_when: false
+  failed_when: nfs_client_home_mount.rc not in [0, 1]
+  when: nfs_client_protected_home | default(false) | bool
+
 - name: Create share directory
   become: true
+  vars:
+    nfs_client_mountpoint_protected: "{{ nfs_client_protected_home | default(false) | bool }}"
   ansible.builtin.file:
     path: "{{ local_path }}"
     state: directory
-    owner: "{{ cluster_admin_user }}"
-    group: "{{ privilege_group_name }}"
-    mode: "0775"
+    owner: "{{ 'root' if nfs_client_mountpoint_protected else cluster_admin_user }}"
+    group: "{{ 'root' if nfs_client_mountpoint_protected else privilege_group_name }}"
+    mode: "{{ '0700' if nfs_client_mountpoint_protected else '0775' }}"
+  when: not nfs_client_mountpoint_protected or nfs_client_home_mount.rc == 1
+
+- name: Keep tmpfiles from reopening the local home directory
+  become: true
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/home.conf
+    content: |
+      # Stack owns the permissions of the shared-home mountpoint.
+      q /srv 0755 - - -
+    owner: root
+    group: root
+    mode: "0644"
+  when: nfs_client_protected_home | default(false) | bool
 
 - name: Wait for NFS server hostname to resolve
   ansible.builtin.command:
@@ -44,11 +67,16 @@
 
 - name: Mount NFS
   vars:
+    nfs_client_base_options: "{{ options if options != '' else 'defaults,nconnect=16' }}"
     nfs_mount_options: >-
       {{
-        (((options if options != '' else 'defaults,nconnect=16').split(','))
-        + ['nofail', 'x-systemd.automount'])
-        | unique | join(',')
+        (
+          (nfs_client_base_options.split(',') | reject('equalto', 'bg') | list
+           + ['nofail', '_netdev', 'x-systemd.mount-timeout=30s'])
+          if nfs_client_protected_home | default(false) | bool
+          else (nfs_client_base_options.split(',')
+                + ['nofail', 'x-systemd.automount', 'x-systemd.mount-timeout=' ~ nfs_client_mount_timeout])
+        ) | unique | join(',')
       }}
   ansible.posix.mount:
     path: "{{ local_path }}"
@@ -61,7 +89,7 @@
   delay: 15
   until: nfs_client_mount is succeeded
 
-- name: Reload systemd for NFS automount
+- name: Reload systemd for the NFS mount
   become: true
   ansible.builtin.systemd:
     daemon_reload: true

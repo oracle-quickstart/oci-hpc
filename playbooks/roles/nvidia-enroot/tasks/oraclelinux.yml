@@ -49,8 +49,8 @@
         dest: "/tmp"
         mode: "0755"
 
-    - name: Execute enroot-check_*.run
-      ansible.builtin.command: bash -c "/tmp/enroot-check_*.run --verify"
+    - name: Execute enroot-check
+      ansible.builtin.command: "/tmp/{{ ansible_facts['oci_versions'].nvidia_enroot.enroot_check.cache | basename }} --verify"
     - ansible.builtin.set_fact:
         enroot_top_path_checked: "/etc/enroot/"
       when: " not 'nvme0n1' in ansible_facts[\"devices\"]"

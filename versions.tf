@@ -3,7 +3,7 @@ terraform {
   required_providers {
     oci = {
       source  = "oracle/oci"
-      version = ">= 7.19.0"
+      version = ">= 9.3.0"
     }
     local = {
       source  = "hashicorp/local"

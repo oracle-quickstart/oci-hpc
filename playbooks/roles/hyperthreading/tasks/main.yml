@@ -1,6 +1,8 @@
 ---
-- ansible.builtin.include_tasks: el.yml
+- name: Configure Hyperthreading tasks for RHEL
+  ansible.builtin.include_tasks: el.yml
   when: ansible_facts['os_family'] == 'RedHat'
 
-- ansible.builtin.include_tasks: ubuntu.yml
+- name: Configure Hyperthreading tasks for Ubuntu
+  ansible.builtin.include_tasks: ubuntu.yml
   when: ansible_facts['distribution'] == 'Ubuntu'

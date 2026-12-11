@@ -8,8 +8,5 @@
 - include_tasks: el.yml
   when: ansible_facts['os_family'] == 'RedHat'
 
-#- include_tasks: el-8.yml
-#  when: ansible_facts['os_family'] == 'RedHat' and ansible_facts['distribution_major_version'] == '8'
-
 - include_tasks: debian.yml
   when: ansible_facts['distribution'] == 'Ubuntu'

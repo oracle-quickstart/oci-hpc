@@ -81,7 +81,7 @@ cluster_name=$(curl -fsL -H "Authorization: Bearer Oracle" \
   http://169.254.169.254/opc/v2/instance/freeformTags/cluster_name)
 inventory="/config/playbooks/inventory_${cluster_name}"
 
-$VENV_PATH/bin/ansible-inventory -i "$inventory" --graph
+/opt/oci-hpc/bin/ansible-inventory -i "$inventory" --graph
 ```
 
 * Installing DGXC benchmarking shared components once on one GPU inventory host:

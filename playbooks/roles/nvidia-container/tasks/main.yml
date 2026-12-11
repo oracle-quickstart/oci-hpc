@@ -1,6 +1,8 @@
 ---
-- ansible.builtin.include_tasks: oraclelinux.yml
+- name: Install NVIDIA container toolkit for Oracle Linux
+  ansible.builtin.include_tasks: oraclelinux.yml
   when: ansible_facts['os_family'] == 'RedHat' and ansible_facts['distribution'] == 'OracleLinux'
 
-- ansible.builtin.include_tasks: ubuntu.yml
+- name: Install NVIDIA container toolkit for Ubuntu
+  ansible.builtin.include_tasks: ubuntu.yml
   when: ansible_facts['distribution'] == 'Ubuntu'

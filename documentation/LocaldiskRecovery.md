@@ -30,6 +30,19 @@ A wrapper playbook (`recover_localdisk.yml`) provides CLI compatibility for reco
 | RAID0 | Striped across all drives | None - any drive failure destroys array | 100% of total |
 | RAID10 | Mirrored pairs, then striped | Can survive drive failures | 50% of total |
 
+Setup and recovery create new RAID10 arrays with `--assume-clean` before
+formatting them as XFS, skipping the initial mirror sync. Existing arrays are
+reused without changing their sync state. A later RAID check may report
+mismatches in unwritten blocks because the initial sync was skipped.
+
+For active non-RAID0 arrays, the role sets `PowerKeyIgnoreInhibited=yes` in a
+logind drop-in so OCI soft reboots can proceed during an md sync or check.
+This makes the power key ignore all shutdown block inhibitors, including the
+udisksd lock. Running logind is reloaded with SIGHUP; stopped or masked logind
+is left stopped. The override is removed when the array is reconfigured as
+RAID0. This applies wherever the `localdisk` role configures an array:
+controller, backup controller, compute, login, and monitoring nodes.
+
 ## Usage
 
 ### Recovering a broken array

@@ -1,13 +1,15 @@
 import click
+import os
 import re
-from lib.cli import completion
-from lib.database import get_nodes_by_any, get_recommendation_node_groups, join_nodes_lists
+import subprocess
+from lib.cli import NodeSelectionMode, click_filter_nodes
+from lib.database import get_recommendation_node_groups, join_nodes_lists
 from lib.functions import get_slurm_state, run_configure, scan_host_api_logic, run_reset_gpus
 from lib.ociwrap import list_instance_maintenance_events, run_reboot, run_terminate, run_tag, run_enable_instance_rdma_plugins
-from lib.cli.recommendations.display import print_ime_node_list, print_node_list
+from lib.cli.recommendations.entries import RecommendationEntry, MaintenanceRecommendationEntry
+from lib.cli.output import TableEntries, table_output
 
 
-from lib.logger import logger
 from datetime import datetime, timedelta, timezone
 
 from ClusterShell.NodeSet import NodeSet
@@ -71,6 +73,7 @@ def _selected_candidates(groups, unreachable, unconfigured, healthcheck):
         if all_modes or unconfigured else []
     )
     return {
+        "ime_terminate": groups["ime_terminate"] if all_modes else [],
         "reboot": _unique_nodes(unreachable_nodes + (groups["reboot"] if all_modes or healthcheck else [])),
         "reset_gpus": groups["reset_gpus"] if all_modes or healthcheck else [],
         "terminate": groups["terminate"] if all_modes or healthcheck else [],
@@ -79,24 +82,8 @@ def _selected_candidates(groups, unreachable, unconfigured, healthcheck):
     }
 
 
-def _requested_ocids(nodes):
-    """Resolve every --nodes identifier; reject partial or empty matches."""
-    requested = {identifier for identifier in NodeSet(nodes)}
-    matches = get_nodes_by_any(NodeSet(nodes))
-    known = {
-        str(value)
-        for node in matches
-        for value in (node.hostname, node.ip_address, node.ocid, node.serial, node.oci_name, node.alternate_hostname)
-        if value
-    }
-    missing = requested - known
-    if missing:
-        raise click.BadParameter(f"Unknown node identifier(s): {', '.join(sorted(missing))}", param_hint="--nodes")
-    return {node.ocid for node in matches}
-
-
 def _filter_groups(groups, ocids):
-    """Apply --nodes to every recommendation category, including reconfigure."""
+    """Apply the node selector to every recommendation category, including reconfigure."""
     if ocids is None:
         return groups
     return {name: [node for node in nodes if node.ocid in ocids] for name, nodes in groups.items()}
@@ -121,12 +108,17 @@ def _event_recommendation(event):
     }.get(event.display_name)
 
 
-def _hold_reason(node, action, now, live_events=()):
+def _hold_reason(node, action, now, events):
     """Explain why an action must wait for OCI or a post-maintenance HC."""
+    if action == "ime_terminate":
+        if not any(_event_recommendation(event) == "TERMINATE" for event in events):
+            return "OCI TERMINATE event is no longer active"
+        return None
+
     if _maintenance_blocks_actions(node, now):
         return f"stored OCI {node.ime_recommendation} event is {node.maintenance_event_lifecycle_state}"
 
-    for event in live_events:
+    for event in events:
         recommendation = _event_recommendation(event)
         if _maintenance_blocks_values(
             recommendation, event.lifecycle_state, event.time_window_start, now
@@ -141,7 +133,7 @@ def _hold_reason(node, action, now, live_events=()):
         finished_times.append(_utc_datetime(node.maintenance_event_time_finished))
     finished_times.extend(
         _utc_datetime(event.time_finished)
-        for event in live_events
+        for event in events
         if event.lifecycle_state == "SUCCEEDED"
         and event.display_name in ("DOWNTIME_HOST_MAINTENANCE", "LIVE_HOST_MAINTENANCE")
     )
@@ -150,20 +142,19 @@ def _hold_reason(node, action, now, live_events=()):
     return None
 
 
-def _partition_actions(candidates, now, live_events_by_ocid=None):
+def _partition_actions(candidates, reason_for):
     """Choose one action per node and split actionable nodes from held nodes."""
     available = {action: [] for action in candidates}
     held = {}
     selected = set()
     # A node must not be rebooted and terminated in the same run.
-    for action in ("terminate", "reboot", "reset_gpus", "enable_rdma", "reconfigure"):
+    for action in ("ime_terminate", "terminate", "reboot", "reset_gpus", "enable_rdma", "reconfigure"):
         for node in _unique_nodes(candidates[action]):
             node_id = node.ocid or node.hostname
             if node_id in selected:
                 continue
             selected.add(node_id)
-            events = live_events_by_ocid.get(node.ocid, ()) if live_events_by_ocid is not None else ()
-            reason = _hold_reason(node, action, now, events)
+            reason = reason_for(node, action)
             if reason:
                 held[node_id] = (node, action, reason)
             else:
@@ -191,16 +182,37 @@ def _live_events_for(nodes):
     return events_by_ocid
 
 
-def _slurm_allows_action(node, state=None):
-    """Require a drained or down node with no allocated or completing work."""
+def _slurm_allows_action(node, state=None, drained_only=False):
+    """Require IDLE+DRAIN for an IME, or drained/down for other actions."""
     state = node.slurm_state if state is None else state
     components = {part.strip().lower() for part in re.split(r"[+,]", state or "")}
-    return bool(components & {"drain", "down"}) and not bool(
+    allowed = (
+        {"idle", "drain"} <= components
+        if drained_only else bool(components & {"drain", "down"})
+    )
+    return allowed and not bool(
         components & {"allocated", "mixed", "completing", "comp"}
     )
 
 
+def _ime_jobs_hold_reason(node):
+    """Fail closed when Slurm cannot confirm that the node has no jobs."""
+    try:
+        result = subprocess.run(
+            ["squeue", "--all", "-h", "-w", node.hostname, "-o", "%i"],
+            capture_output=True, text=True, check=True,
+            env={key: value for key, value in os.environ.items() if not key.startswith("SQUEUE_")},
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return f"cannot verify Slurm jobs: {exc}"
+    jobs = result.stdout.split()
+    if jobs:
+        return f"Slurm still lists jobs on the node: {', '.join(jobs)}"
+    return None
+
+
 @recom.command()
+@table_output(RecommendationEntry, MaintenanceRecommendationEntry)
 @click.option('--healthcheck', is_flag=True, help='Show Healthcheck Recommendations with OCI maintenance holds.', default=False)
 @click.option('--unreachable', is_flag=True, help='Only show the unreachable nodes.', default=False)
 @click.option('--unconfigured', is_flag=True, help='Only show the nodes failing to start.', default=False)
@@ -225,81 +237,66 @@ def list(unreachable, unconfigured, healthcheck, unreachable_timeout, unconfigur
     now = datetime.now(timezone.utc)
     held_nodes = [node for node in ime_repair_nodes if _maintenance_blocks_actions(node, now)]
     scheduled_nodes = [node for node in ime_repair_nodes if not _maintenance_blocks_actions(node, now)]
-    available, held_actions = _partition_actions(candidates, now)
-    reboot_nodes = available["reboot"]
-    reset_gpu_nodes = available["reset_gpus"]
-    terminate_nodes = available["terminate"]
-    enable_rdma_nodes = available["enable_rdma"]
-    reconfigure_nodes = available["reconfigure"]
 
-    if reboot_nodes:
-        print_node_list(reboot_nodes, "Nodes to Reboot")
-        click.echo(NodeSet(','.join(node.hostname for node in reboot_nodes)))
-    if reset_gpu_nodes:
-        print_node_list(reset_gpu_nodes, "Nodes to Reset GPUs")
-        click.echo(NodeSet(','.join(node.hostname for node in reset_gpu_nodes)))
-    if terminate_nodes:
-        print_node_list(terminate_nodes, "Nodes to Terminate")
-        click.echo(NodeSet(','.join(node.hostname for node in terminate_nodes)))
-    if enable_rdma_nodes:
-        print_node_list(enable_rdma_nodes, "Nodes to Enable Instance RDMA Plugins")
-        click.echo(NodeSet(','.join(node.hostname for node in enable_rdma_nodes)))
-    if reconfigure_nodes:
-        print_node_list(reconfigure_nodes, "Nodes to Reconfigure")
-        click.echo(NodeSet(','.join(node.hostname for node in reconfigure_nodes)))
+    def cached_hold_reason(node, action):
+        if action == "ime_terminate":
+            # The stored TERMINATE event is what put this node in the list.
+            return None
+        return _hold_reason(node, action, now, ())
 
-    if not reboot_nodes and not reset_gpu_nodes:
-        if candidates["reboot"] or candidates["reset_gpus"]:
-            logger.info("Reboot or GPU reset recommendations are held pending OCI maintenance or a fresh healthcheck\n")
-        else:
-            logger.info("There are no nodes requiring reboot or GPU reset\n")
-    if not terminate_nodes:
-        if candidates["terminate"]:
-            logger.info("Healthcheck termination is held pending OCI maintenance or a fresh healthcheck\n")
-        else:
-            logger.info("There are no passive-healthcheck termination recommendations\n")
-    if not enable_rdma_nodes:
-        if candidates["enable_rdma"]:
-            logger.info("Instance RDMA plugin enablement is held pending OCI maintenance or a fresh healthcheck\n")
-        else:
-            logger.info("There are no nodes requiring Instance RDMA plugin enablement\n")
-    if not reconfigure_nodes:
-        if candidates["reconfigure"]:
-            logger.info("Reconfiguration is held by OCI maintenance\n")
-        else:
-            logger.info("There are no nodes in need of reconfiguration\n")
-
+    available, held_actions = _partition_actions(candidates, cached_hold_reason)
     recheck_nodes = _unique_nodes([
         node for node, _, reason in held_actions.values()
         if reason == "passive healthcheck predates completed OCI maintenance"
     ])
-    if recheck_nodes:
-        print_node_list(recheck_nodes, "Awaiting post-maintenance passive healthcheck")
-        click.echo(NodeSet(','.join(node.hostname for node in recheck_nodes)))
-
-    if held_nodes:
-        print_ime_node_list(held_nodes, "OCI maintenance active or imminent")
-        click.echo(NodeSet(','.join(node.hostname for node in held_nodes)))
-    if scheduled_nodes:
-        print_ime_node_list(scheduled_nodes, "OCI maintenance scheduled")
-        click.echo(NodeSet(','.join(node.hostname for node in scheduled_nodes)))
+    for title, nodes, entry_type in (
+        ("Nodes to Reboot", available["reboot"], RecommendationEntry),
+        ("Nodes to Reset GPUs", available["reset_gpus"], RecommendationEntry),
+        ("Nodes to Terminate", available["terminate"], RecommendationEntry),
+        ("OCI TERMINATE maintenance events", ime_terminate_nodes, MaintenanceRecommendationEntry),
+        ("Nodes to Enable Instance RDMA Plugins", available["enable_rdma"], RecommendationEntry),
+        ("Nodes to Reconfigure", available["reconfigure"], RecommendationEntry),
+        ("Awaiting post-maintenance passive healthcheck", recheck_nodes, RecommendationEntry),
+        ("OCI maintenance active or imminent", held_nodes, MaintenanceRecommendationEntry),
+        ("OCI maintenance scheduled", scheduled_nodes, MaintenanceRecommendationEntry),
+    ):
+        if nodes:
+            yield TableEntries([entry_type.from_node(node) for node in nodes], title=title)
+            hostnames = NodeSet.fromlist(node.hostname for node in nodes if node.hostname)
+            if hostnames:
+                click.echo(f"{title}: {hostnames}", err=True)
+    for actions, label in (
+        (("reboot", "reset_gpus"), "Reboot or GPU reset"),
+        (("ime_terminate", "terminate"), "Termination"),
+        (("enable_rdma",), "Instance RDMA Plugin enablement"),
+        (("reconfigure",), "Reconfiguration"),
+    ):
+        if not any(available[action] for action in actions):
+            if any(action in actions for _, action, _ in held_actions.values()):
+                click.echo(f"{label}: waiting for OCI maintenance or a fresh passive healthcheck.", err=True)
+            else:
+                click.echo(f"{label}: no recommendations.", err=True)
     if ime_terminate_nodes:
-        print_ime_node_list(ime_terminate_nodes, "OCI termination recommended")
-        click.echo(NodeSet(','.join(node.hostname for node in ime_terminate_nodes)))
-
-    if held_nodes or scheduled_nodes or ime_terminate_nodes:
-        click.echo("mgmt recommendations run rechecks OCI maintenance before acting.\n")
-
-    available_nodes=scan_host_api_logic()
+        if all_recommendations:
+            click.echo(
+                "For OCI TERMINATE events, mgmt recommendations run tags and terminates a node "
+                "only after confirming a live event, IDLE+DRAIN state, and no Slurm jobs.",
+                err=True,
+            )
+        else:
+            click.echo("OCI TERMINATE events are informational in this filtered mode.", err=True)
+    elif held_nodes or scheduled_nodes:
+        click.echo("mgmt recommendations run rechecks OCI maintenance before acting.", err=True)
+    available_nodes = scan_host_api_logic()
     if not available_nodes:
-        logger.info("There are no available nodes in the dedicated pool\n")
-    for shape in available_nodes.keys():
-        click.echo(f"There are {available_nodes[shape]} available nodes of shape {shape} in your pool. running the recommandations will not add the nodes\n")
+        click.echo("There are no available nodes in the dedicated pool.", err=True)
+    for shape, count in available_nodes.items():
+        click.echo(f"There are {count} available nodes of shape {shape} in your pool; recommendations do not add nodes.", err=True)
 
 
 @recom.command()
 @click.pass_obj
-@click.option('--nodes', required=False, help='Comma separated list of nodes (IP Addresses, hostnames, OCID\'s, serials or oci names)', shell_complete=completion.complete_node_identifiers)
+@click_filter_nodes(mode=NodeSelectionMode.OPTIONAL)
 @click.option('--healthcheck', is_flag=True, help='', default=False)
 @click.option('--unreachable', is_flag=True, help='Get full information about the nodes.', default=False)
 @click.option('--unconfigured', is_flag=True, help='Get full information about the nodes.', default=False)
@@ -307,13 +304,16 @@ def list(unreachable, unconfigured, healthcheck, unreachable_timeout, unconfigur
 @click.option('--unconfigured_timeout', type=int, help='Timeout in minutes before a node is considered unreachable.', default=60)
 @click.option('--dry-run', is_flag=True, help='Show actions and skips without changing nodes or OCI resources.')
 def run(cfg, unreachable, unconfigured, healthcheck, nodes, unreachable_timeout, unconfigured_timeout, dry_run):
-    """Apply the same recommendations as list after a live OCI maintenance check."""
+    """Apply recommendations to eligible nodes after a live OCI maintenance check.
+
+    Use either --nodes or --fields to limit the run.
+    """
     groups = get_recommendation_node_groups(
         timedelta(minutes=unreachable_timeout),
         timedelta(minutes=unconfigured_timeout),
     )
     if nodes:
-        groups = _filter_groups(groups, _requested_ocids(nodes))
+        groups = _filter_groups(groups, {node.ocid for node in nodes})
     candidates = _selected_candidates(groups, unreachable, unconfigured, healthcheck)
     candidate_nodes = _unique_nodes([node for items in candidates.values() for node in items])
     if not candidate_nodes:
@@ -322,28 +322,42 @@ def run(cfg, unreachable, unconfigured, healthcheck, nodes, unreachable_timeout,
 
     # Verify every candidate before planning; a failed OCI lookup aborts the run.
     live_events = _live_events_for(candidate_nodes)
-    available, held = _partition_actions(candidates, datetime.now(timezone.utc), live_events)
+    now = datetime.now(timezone.utc)
+    available, held = _partition_actions(
+        candidates,
+        lambda node, action: _hold_reason(node, action, now, live_events.get(node.ocid, ())),
+    )
+    live_slurm = get_slurm_state() if available["ime_terminate"] else {}
     for action, action_nodes in available.items():
         if action == "reconfigure":
             continue
         for node in action_nodes[:]:
-            if not _slurm_allows_action(node):
+            state = (
+                live_slurm.get(node.hostname, {}).get("state", "unknown")
+                if action == "ime_terminate" else node.slurm_state
+            )
+            if not _slurm_allows_action(node, state, drained_only=action == "ime_terminate"):
                 action_nodes.remove(node)
+                requirement = "fully drained" if action == "ime_terminate" else "drained or down"
                 held[node.ocid or node.hostname] = (
-                    node, action, f"Slurm state {node.slurm_state!r} is not drained or down"
+                    node, action, f"Slurm state {state!r} is not {requirement}"
                 )
+            elif action == "ime_terminate" and (reason := _ime_jobs_hold_reason(node)):
+                action_nodes.remove(node)
+                held[node.ocid or node.hostname] = (node, action, reason)
 
     for node, action, reason in held.values():
         click.echo(f"Skipping {node.hostname} ({action}): {reason}")
 
     labels = {
+        "ime_terminate": "tag and terminate (OCI IME)",
         "terminate": "tag and terminate",
         "reboot": "reboot",
         "reset_gpus": "reset GPUs",
         "enable_rdma": "enable instance RDMA plugins",
         "reconfigure": "reconfigure",
     }
-    for action in ("terminate", "reboot", "reset_gpus", "enable_rdma", "reconfigure"):
+    for action in ("ime_terminate", "terminate", "reboot", "reset_gpus", "enable_rdma", "reconfigure"):
         action_nodes = available[action]
         if action_nodes:
             verb = "Would" if dry_run else "Will"
@@ -364,17 +378,31 @@ def run(cfg, unreachable, unconfigured, healthcheck, nodes, unreachable_timeout,
             return False
         if action != "reconfigure":
             live_state = get_slurm_state().get(node.hostname, {}).get("state")
-            if not _slurm_allows_action(node, live_state or "unknown"):
+            if not _slurm_allows_action(
+                node, live_state or "unknown", drained_only=action == "ime_terminate"
+            ):
                 click.echo(
                     f"Skipping {node.hostname} ({action}): live Slurm state "
-                    f"{live_state or 'unknown'!r} is not safely drained or down"
+                    f"{live_state or 'unknown'!r} is not safe for this action"
                 )
+                return False
+            if action == "ime_terminate" and (reason := _ime_jobs_hold_reason(node)):
+                click.echo(f"Skipping {node.hostname} ({action}): {reason}")
                 return False
         return True
 
-    for node in available["terminate"]:
-        if ready(node, "terminate"):
-            run_tag(node)
+    failed_tags = []
+    for action in ("ime_terminate", "terminate"):
+        for node in available[action]:
+            if not ready(node, action):
+                continue
+            if not run_tag(node):
+                click.echo(f"Skipping termination of {node.hostname}: host-status-tag prerequisite failed.")
+                failed_tags.append(node.hostname)
+                continue
+            if action == "ime_terminate" and not ready(node, action):
+                click.echo(f"Tagged {node.hostname}; termination skipped after the final safety check.")
+                continue
             run_terminate(node)
     for node in available["reboot"]:
         if ready(node, "reboot"):
@@ -392,3 +420,9 @@ def run(cfg, unreachable, unconfigured, healthcheck, nodes, unreachable_timeout,
     available_nodes = scan_host_api_logic()
     for shape, count in available_nodes.items():
         click.echo(f"There are {count} available nodes of shape {shape} in your pool.")
+    if failed_tags:
+        raise click.ClickException(
+            f"Host-status tagging failed; termination skipped for: {', '.join(failed_tags)}. "
+            "Use mgmt nodes tag-and-terminate --force --nodes <nodes> to bypass the "
+            "host-status-tag prerequisite and terminate nodes that may be untagged."
+        )

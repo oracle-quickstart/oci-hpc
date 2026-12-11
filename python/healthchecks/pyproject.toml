@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "healthchecks"
+version = "20261210.0"
+description = "OCI HPC GPU healthcheck tools."
+requires-python = ">=3.10"
+dependencies = [
+    "distro",
+    "psutil",
+    "PyYAML",
+    "requests",
+]
+
+[project.optional-dependencies]
+cuda12 = [
+    "numpy",
+    "cupy-cuda12x",
+]
+cuda13 = [
+    "numpy",
+    "cupy-cuda13x",
+]
+
+[project.scripts]
+"active_healthcheck" = "healthchecks.__main__:main"
+"check_gpu_setup" = "healthchecks.__main__:main"
+"gpu_bw_test" = "healthchecks.__main__:main"
+"gpu_sdc_checker" = "healthchecks.__main__:main"
+"multi_node_active_healthcheck" = "healthchecks.__main__:main"
+"rdma_link_flapping" = "healthchecks.__main__:main"
+"xid_checker" = "healthchecks.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["healthchecks"]
+
+[tool.hatch.build.targets.wheel.shared-scripts]
+"scripts/active_HC.sbatch" = "active_HC.sbatch"
+"scripts/gpu_reset.sh" = "gpu_reset.sh"
+"scripts/multi_node_active_HC.sbatch" = "multi_node_active_HC.sbatch"
+
+[tool.hatch.build.targets.wheel.shared-data]
+"healthchecks/data/B300MP.xml" = "share/B300MP.xml"
+"healthchecks/data/GB300MP.xml" = "share/GB300MP.xml"

@@ -1,23 +1,8 @@
 ---
-- name: Set Slurm topology inventory Python path
-  ansible.builtin.set_fact:
-    slurm_topology_inventory_python: >-
-      {% if ansible_facts['distribution'] == 'Ubuntu' %}
-      /config/venv/{{ ansible_facts['distribution'] }}_{{ ansible_facts['distribution_version'] }}_{{ ansible_facts['architecture'] }}/oci/bin/python3
-      {% elif ansible_facts['distribution'] == 'OracleLinux' %}
-      /config/venv/Ol_{{ ansible_facts['distribution_version'] }}_{{ ansible_facts['architecture'] }}/oci/bin/python3
-      {% elif venv_path is defined %}
-      {{ venv_path }}/bin/python3
-      {% else %}
-      python3
-      {% endif %}
-  run_once: true
-
 - name: Read compute node topology records from mgmt
   ansible.builtin.command:
     argv:
-      - "{{ slurm_topology_inventory_python | trim }}"
-      - /config/mgmt/manage.py
+      - "{{ mgmt_path }}"
       - nodes
       - list
       - --columns
@@ -26,7 +11,6 @@
       - role=compute
       - --format
       - json
-      - --one-line
   register: slurm_topology_inventory_result
   changed_when: false
   # A controller-only deployment validly returns []; wait only for mgmt to
@@ -46,10 +30,9 @@
 - name: Read compute configurations from mgmt
   ansible.builtin.command:
     argv:
-      - "{{ slurm_topology_inventory_python | trim }}"
-      - /config/mgmt/manage.py
+      - "{{ mgmt_path }}"
       - configurations
-      - list
+      - export
       - --role
       - compute
       - --format

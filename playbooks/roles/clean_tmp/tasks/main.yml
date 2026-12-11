@@ -1,4 +1,6 @@
-- include_tasks: el.yml
+- name: Clean temporary directory for Oracle Linux
+  include_tasks: el.yml
   when: ansible_facts['os_family'] == 'RedHat'
-- include_tasks: ubuntu.yml
+- name: Clean temporary directory for Ubuntu
+  include_tasks: ubuntu.yml
   when: ansible_facts['os_family'] == 'Debian'

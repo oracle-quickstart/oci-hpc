@@ -82,7 +82,7 @@ resource "oci_core_instance" "controller" {
   }
 
   metadata = {
-    ssh_authorized_keys = "${var.ssh_key}\n${tls_private_key.ssh.public_key_openssh}${var.compute_node_ssh_key}"
+    ssh_authorized_keys = local.ssh_authorized_keys
   }
   source_details {
     //    source_id   = var.use_standard_image ? data.oci_core_images.linux.images.0.id : local.custom_controller_image_ocid
@@ -118,16 +118,18 @@ resource "null_resource" "controller" {
       "sudo systemctl daemon-reload",
       "for i in {1..30}; do sudo mount /config ; mountpoint -q /config && break || { echo 'Waiting for /config to be mounted...'; sleep 10 ; }; done",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config",
+      "mkdir -p /config/src",
+      "mkdir -p /config/etc",
       "mkdir -p /config/logs",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/logs",
       "mkdir -p /config/bin",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin",
-      "mkdir -p /config/key",
-      "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/key",
+      "mkdir -p /config/etc/keys",
+      "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/etc/keys",
       "mkdir -p /config/playbooks/group_vars/all"
       ],
       var.slurm_federation ? [
-        "echo ${var.munge_key} | base64 -d > /config/key/munge.key"
+        "echo ${var.munge_key} | base64 -d > /config/etc/keys/munge.key"
       ] : [],
       [
         "mkdir -p /config/3rdparty",
@@ -215,7 +217,7 @@ resource "null_resource" "controller" {
 
   provisioner "file" {
     content     = tls_private_key.ssh.private_key_openssh
-    destination = "/config/key/cluster.key"
+    destination = "/config/etc/keys/cluster.key"
     connection {
       host        = local.host
       type        = "ssh"
@@ -226,20 +228,8 @@ resource "null_resource" "controller" {
   }
 
   provisioner "file" {
-    content     = tls_private_key.ssh.private_key_openssh
-    destination = "/home/${local.cluster_admin_user}/.ssh/cluster.key"
-    connection {
-      host        = local.host
-      type        = "ssh"
-      user        = local.cluster_admin_user
-      private_key = tls_private_key.ssh.private_key_pem
-      timeout     = "10m"
-    }
-  }
-
-  provisioner "file" {
-    content     = tls_private_key.ssh.public_key_openssh
-    destination = "/home/${local.cluster_admin_user}/.ssh/ed25519.pub"
+    content     = local.ssh_authorized_keys
+    destination = "/config/etc/keys/public"
     connection {
       host        = local.host
       type        = "ssh"
@@ -249,8 +239,8 @@ resource "null_resource" "controller" {
     }
   }
   provisioner "file" {
-    content     = tls_private_key.ssh.public_key_openssh
-    destination = "/config/key/public"
+    source      = "${path.module}/python/healthchecks"
+    destination = "/config/src/"
     connection {
       host        = local.host
       type        = "ssh"
@@ -261,7 +251,29 @@ resource "null_resource" "controller" {
   }
   provisioner "file" {
     source      = "${path.module}/mgmt"
-    destination = "/config/"
+    destination = "/config/src/"
+    connection {
+      host        = local.host
+      type        = "ssh"
+      user        = local.cluster_admin_user
+      private_key = tls_private_key.ssh.private_key_pem
+      timeout     = "10m"
+    }
+  }
+}
+
+resource "null_resource" "bootstrap_versions" {
+  depends_on = [null_resource.controller]
+
+  triggers = {
+    controller = oci_core_instance.controller.id
+    manifest   = jsonencode(yamldecode(file("${path.module}/playbooks/versions.yaml")).bootstrap)
+  }
+
+  provisioner "file" {
+    content     = self.triggers.manifest
+    destination = "/config/version.json"
+
     connection {
       host        = local.host
       type        = "ssh"
@@ -273,7 +285,7 @@ resource "null_resource" "controller" {
 }
 
 resource "null_resource" "cluster" {
-  depends_on = [null_resource.controller, oci_core_instance.controller]
+  depends_on = [null_resource.controller, null_resource.bootstrap_versions, oci_core_instance.controller]
 
   provisioner "file" {
     content = templatefile("${path.module}/inventory.tpl", {
@@ -292,9 +304,11 @@ resource "null_resource" "cluster" {
       zone_name                      = local.zone_name,
       create_fss                     = var.create_fss,
       shared_home                    = var.shared_home,
+      home_source_host               = local.home_source_host,
+      home_source_path               = local.home_source_path,
       add_nfs                        = var.add_nfs,
       nfs_target_path                = var.nfs_target_path,
-      nfs_source_IP                  = local.nfs_source_IP,
+      nfs_source_host                = local.nfs_source_host,
       nfs_source_path                = var.nfs_source_path,
       nfs_options                    = var.nfs_options,
       config_fss_hostname            = local.config_fss_hostname,
@@ -424,12 +438,9 @@ resource "null_resource" "cluster" {
 
   provisioner "file" {
     content = templatefile("${path.module}/conf/marketplace.conf", {
-      hpc_option1    = var.marketplace_version_id["HPC_OL8"]
-      gpu_option1    = var.marketplace_version_id["GPU_OL8_NV550"]
-      gpu_option2    = var.marketplace_version_id["GPU_OL8_NV570"]
-      gpu_option3    = var.marketplace_version_id["GPU_OL8_AMD632"]
-      listing_id_HPC = var.marketplace_listing_id_HPC
-      listing_id_GPU = var.marketplace_listing_id_GPU
+      marketplace_version_id = var.marketplace_version_id
+      listing_id_HPC         = var.marketplace_listing_id_HPC
+      listing_id_GPU         = var.marketplace_listing_id_GPU
     })
 
     destination = "/config/conf/marketplace.conf"
@@ -444,7 +455,6 @@ resource "null_resource" "cluster" {
   provisioner "remote-exec" {
     inline = [
       "#!/bin/bash",
-      "chmod 600 /home/${local.cluster_admin_user}/.ssh/cluster.key",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin",
       "cp /opt/oci-hpc/bin/common.sh /config/bin",
       "cp /opt/oci-hpc/bin/compute.sh /config/bin",
@@ -454,26 +464,24 @@ resource "null_resource" "cluster" {
       "cp /opt/oci-hpc/bin/setup_ansible.sh /config/bin",
       "cp /opt/oci-hpc/bin/setup_environment.sh /config/bin",
       "cp /opt/oci-hpc/bin/setup_os_packages.sh /config/bin",
+      "cp /opt/oci-hpc/bin/setup_uv.sh /config/bin",
+      "cp /opt/oci-hpc/bin/setup_python.sh /config/bin",
       "cp /opt/oci-hpc/bin/setup_python_packages.sh /config/bin",
       "cp /opt/oci-hpc/bin/setup_run_ansible.sh /config/bin",
-      "cp /opt/oci-hpc/bin/uv_wrapper.sh /config/bin",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin/compute.sh",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin/login.sh",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin/monitoring.sh",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin/common.sh",
       "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin/custom_ansible.sh",
-      "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/bin/uv_wrapper.sh",
       "sudo chmod 775 /config/bin/compute.sh",
       "sudo chmod 775 /config/bin/login.sh",
       "sudo chmod 775 /config/bin/monitoring.sh",
       "sudo chmod 775 /config/bin/common.sh",
       "sudo chmod 775 /config/bin/custom_ansible.sh",
-      "sudo chmod 600 /config/key/cluster.key",
+      "sudo chmod 600 /config/etc/keys/cluster.key",
       "sudo chmod 775 /config/bin/cloud-init.sh",
-      "sudo chmod 775 /config/bin/uv_wrapper.sh",
       "sudo chmod 777 /config/playbooks",
-      "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/key/cluster.key",
-      "sudo cp -pr /home/${local.cluster_admin_user}/.ssh/cluster.key /home/${local.cluster_admin_user}/.ssh/id_ed25519",
+      "sudo chown ${local.cluster_admin_user}:${local.cluster_admin_user} /config/etc/keys/cluster.key",
       "chmod a+x /opt/oci-hpc/bin/*.sh",
       "exit_code=$${PIPESTATUS[0]}",
     "exit $exit_code"]
@@ -490,8 +498,15 @@ resource "null_resource" "cluster" {
       "# Don't run in /home, directory may switch mountpoints.",
       "cd /",
       "set -o pipefail",
-      "timeout --foreground 60m /opt/oci-hpc/bin/controller.sh | tee -a /config/logs/initial_configure.log ",
-      "exit_code=$${PIPESTATUS[0]}",
+      "# Ubuntu 26.04 sudo-rs PTY workaround (LP: #2150073); detect this node, including custom images.",
+      "source /etc/os-release",
+      "if [[ \"$ID\" == ubuntu && \"$VERSION_ID\" == 26.04 ]]; then",
+      "  setsid --wait timeout --foreground 60m /opt/oci-hpc/bin/controller.sh </dev/null 2>&1 | tee -a /config/logs/initial_configure.log",
+      "  exit_code=$${PIPESTATUS[0]}",
+      "else",
+      "  timeout --foreground 60m /opt/oci-hpc/bin/controller.sh | tee -a /config/logs/initial_configure.log ",
+      "  exit_code=$${PIPESTATUS[0]}",
+      "fi",
       "if [ $${exit_code} -ne 0 ]; then",
       "  echo 'controller.sh failed; dumping diagnostics'",
       "  echo '--- tail /config/logs/initial_configure.log ---'",
@@ -499,7 +514,7 @@ resource "null_resource" "cluster" {
       "  echo '--- ansible install markers ---'",
       "  ls -l /config/playbooks/ansible_install_* 2>/dev/null || true",
       "  echo '--- controller artifacts ---'",
-      "  ls -l /config/playbooks/inventory /config/playbooks/inventory_* /config/key/* 2>/dev/null || true",
+      "  ls -l /config/playbooks/inventory /config/playbooks/inventory_* /config/etc/keys/* 2>/dev/null || true",
       "  echo '--- running processes ---'",
       "  ps -ef | egrep 'controller.sh|setup_ansible.sh|ansible-galaxy|configure.sh|timeout --foreground' | egrep -v egrep || true",
       "fi",
@@ -532,7 +547,7 @@ resource "null_resource" "configure" {
       "  echo '--- tail /config/logs/initial_configure.log ---'",
       "  tail -n 100 /config/logs/initial_configure.log || true",
       "  echo '--- controller artifacts ---'",
-      "  ls -l /config/playbooks/inventory /config/playbooks/inventory_* /config/key/* 2>/dev/null || true",
+      "  ls -l /config/playbooks/inventory /config/playbooks/inventory_* /config/etc/keys/* 2>/dev/null || true",
       "  echo '--- logs directory ---'",
       "  ls -l /config/logs || true",
       "  echo '--- recent node logs ---'",
@@ -541,6 +556,25 @@ resource "null_resource" "configure" {
       "  ps -ef | egrep 'configure.sh|ansible-playbook|setup_run_ansible.sh|timeout --foreground' | egrep -v egrep || true",
       "fi",
     "exit $exit_code"]
+    connection {
+      host        = local.host
+      type        = "ssh"
+      user        = local.cluster_admin_user
+      private_key = tls_private_key.ssh.private_key_pem
+    }
+  }
+
+  provisioner "file" {
+    content     = <<-YAML
+      schema_version: ${local.stack_manifest.schema_version}
+      deployed_at: ${jsonencode(local.stack_manifest.deployed_at)}
+      version: ${jsonencode(local.stack_manifest.version)}
+      source:
+        revision: ${jsonencode(local.stack_manifest.source.revision)}
+        tag: ${jsonencode(local.stack_manifest.source.tag)}
+    YAML
+    destination = "/config/etc/manifest.yaml"
+
     connection {
       host        = local.host
       type        = "ssh"

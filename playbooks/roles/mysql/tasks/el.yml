@@ -22,19 +22,6 @@
     mysql_root_pwd: "{{ lookup('password', '/etc/opt/oci-hpc/passwords/mysql/root.txt chars=ascii_letters,digits') }}"
 
 - block:
-    - name: Select mysql package ol8
-      set_fact:
-        package_name: mysql-release-el8
-
-    - name: Install MySQL packages ol8
-      vars:
-        package_name: "{{ mysql_packages_ol8 }}"
-        package_repo: ol8_MySQL80
-      include_role:
-        name: safe_yum
-  when: ansible_facts['distribution_major_version'] == '8'
-
-- block:
     - name: Select mysql package ol9
       set_fact:
         package_name: mysql-release-el9
@@ -146,7 +133,7 @@
       no_log: true
 
     - block:
-        - name: Set MySQL root pasword ol8
+        - name: Set MySQL root password on OL9
           become: true
           mysql_user:
             name: root
@@ -174,7 +161,7 @@
           command: mysql --user root --password={{ mysql_root_pwd }} --connect-expired-password --execute="ALTER USER 'root'@'localhost' IDENTIFIED BY '{{
             mysql_root_pwd }}';"
           when: dbstatus.rc != 0
-      when: ansible_facts['distribution_major_version'] == '8' or ansible_facts['distribution_major_version'] == '9'
+      when: ansible_facts['distribution_major_version'] == '9'
 
     - name: Render /root/.my.cnf
       become: true

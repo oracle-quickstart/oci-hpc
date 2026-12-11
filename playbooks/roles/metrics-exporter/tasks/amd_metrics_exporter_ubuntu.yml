@@ -1,87 +1,94 @@
 ---
-- name: Update apt cache
-  become: true
-  ansible.builtin.apt:
-    update_cache: true
+- name: Warn when AMD device metrics exporter is unsupported
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: Skipping AMD device metrics exporter on Ubuntu
+      {{ ansible_facts['distribution_version'] }} {{ ansible_facts['architecture'] }}.
+      Supported platforms are Ubuntu 22.04 and 24.04 on x86_64.
+      Node configuration will continue.
+  when: >-
+    ansible_facts['distribution_version'] not in ['22.04', '24.04']
+    or ansible_facts['architecture'] != 'x86_64'
 
-- name: Install APT prerequisites
-  become: true
-  ansible.builtin.apt:
-    name:
-      - vim
-      - wget
-      - gpg
-    state: present
+- name: Configure AMD device metrics exporter on supported platforms
+  when:
+    - ansible_facts['distribution_version'] in ['22.04', '24.04']
+    - ansible_facts['architecture'] == 'x86_64'
+  block:
+    - name: Update apt cache
+      become: true
+      ansible.builtin.apt:
+        update_cache: true
 
-- name: Set Ubuntu codename for ROCm repository
-  ansible.builtin.set_fact:
-    ubuntu_codename: "{{ 'noble' if ansible_facts['distribution_version'] == '24.04' else 'jammy' }}"
+    - name: Set Ubuntu codename for ROCm repository
+      ansible.builtin.set_fact:
+        ubuntu_codename: "{{ {'22.04': 'jammy', '24.04': 'noble'}[ansible_facts['distribution_version']] }}"
 
-- name: Add AMD device metrics exporter repository
-  become: true
-  ansible.builtin.deb822_repository:
-    name: amd-device-metrics-exporter
-    types:
-      - deb
-    uris:
-      - "{{ ansible_facts['oci_versions'].metrics_exporter.amd_device_metrics_exporter.repo }}"
-    suites:
-      - "{{ ubuntu_codename }}"
-    components:
-      - main
-    architectures:
-      - amd64
-    signed_by: "{{ ansible_facts['oci_versions'].metrics_exporter.amd_device_metrics_exporter.key_url }}"
-    state: present
+    - name: Add AMD device metrics exporter repository
+      become: true
+      ansible.builtin.deb822_repository:
+        name: amd-device-metrics-exporter
+        types:
+          - deb
+        uris:
+          - "{{ ansible_facts['oci_versions'].metrics_exporter.amd_device_metrics_exporter.repo }}"
+        suites:
+          - "{{ ubuntu_codename }}"
+        components:
+          - main
+        architectures:
+          - amd64
+        signed_by: "{{ ansible_facts['oci_versions'].metrics_exporter.amd_device_metrics_exporter.key_url }}"
+        state: present
 
-- name: Update apt cache after adding repository
-  become: true
-  ansible.builtin.apt:
-    update_cache: true
+    - name: Update apt cache after adding repository
+      become: true
+      ansible.builtin.apt:
+        update_cache: true
 
-- name: Install AMD GPU exporter package
-  become: true
-  ansible.builtin.apt:
-    name: "{{ ansible_facts['oci_versions'].metrics_exporter.amd_device_metrics_exporter.packages }}"
-    state: present
+    - name: Install AMD GPU exporter package
+      become: true
+      ansible.builtin.apt:
+        name: "{{ ansible_facts['oci_versions'].metrics_exporter.amd_device_metrics_exporter.packages }}"
+        state: present
 
-- name: Render amd_gpu_exporter config file
-  become: true
-  ansible.builtin.template:
-    src: amd_exporter_config.json.j2
-    dest: /etc/metrics/config.json
-    mode: "0744"
+    - name: Render amd_gpu_exporter config file
+      become: true
+      ansible.builtin.template:
+        src: amd_exporter_config.json.j2
+        dest: /etc/metrics/config.json
+        mode: "0744"
 
-- name: Create systemd override directory for AMD metrics exporter
-  become: true
-  ansible.builtin.file:
-    path: /etc/systemd/system/amd-metrics-exporter.service.d
-    state: directory
-    mode: '0755'
+    - name: Create systemd override directory for AMD metrics exporter
+      become: true
+      ansible.builtin.file:
+        path: /etc/systemd/system/amd-metrics-exporter.service.d
+        state: directory
+        mode: '0755'
 
-- name: Override AMD metrics exporter service to use custom config
-  become: true
-  ansible.builtin.copy:
-    dest: /etc/systemd/system/amd-metrics-exporter.service.d/override.conf
-    content: |
-      [Service]
-      ExecStart=
-      ExecStart=/usr/local/bin/amd-metrics-exporter -amd-metrics-config /etc/metrics/config.json
-    mode: '0644'
+    - name: Override AMD metrics exporter service to use custom config
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/amd-metrics-exporter.service.d/override.conf
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/local/bin/amd-metrics-exporter -amd-metrics-config /etc/metrics/config.json
+        mode: '0644'
 
-- name: Reload systemd daemon
-  become: true
-  ansible.builtin.systemd:
-    daemon_reload: true
+    - name: Reload systemd daemon
+      become: true
+      ansible.builtin.systemd:
+        daemon_reload: true
 
-- name: Enable AMD metrics exporter service
-  become: true
-  ansible.builtin.systemd:
-    name: amd-metrics-exporter.service
-    enabled: true
+    - name: Enable AMD metrics exporter service
+      become: true
+      ansible.builtin.systemd:
+        name: amd-metrics-exporter.service
+        enabled: true
 
-- name: Start AMD metrics exporter service
-  become: true
-  ansible.builtin.systemd:
-    name: amd-metrics-exporter.service
-    state: started
+    - name: Start AMD metrics exporter service
+      become: true
+      ansible.builtin.systemd:
+        name: amd-metrics-exporter.service
+        state: started

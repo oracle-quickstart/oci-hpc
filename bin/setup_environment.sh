@@ -5,12 +5,11 @@ export VERSION
 export VERSION_ID
 export VERSION_MAJOR="$(echo "${VERSION_ID}" | awk -F. '{print $1}')"
 
-if [[ "${ID}" == "ol" && "${VERSION_MAJOR}" == "8" ]]; then
-  export USING_OL8=true
-else
-  export USING_OL8=false
-fi
-
-export UV_INSTALL_DIR="/config/venv/${ID^}_${VERSION_ID}_$(uname -m)"
-export VENV_PATH="${UV_INSTALL_DIR}/oci"
-export VENV_OS_ARCH="${ID^}_${VERSION_ID}_$(uname -m)"
+export UV_INSTALL_DIR="/opt/oci-hpc"
+export PATH="/opt/oci-hpc/bin:${PATH}"
+export UV_CACHE_DIR="${UV_INSTALL_DIR}/cache/uv"
+export UV_PYTHON_INSTALL_DIR="${UV_INSTALL_DIR}/python"
+export UV_PYTHON_BIN_DIR="${UV_INSTALL_DIR}/bin"
+export VENV_PATH="${UV_INSTALL_DIR}/venv"
+export UV_TOOL_DIR="${UV_INSTALL_DIR}/tools"
+export UV_TOOL_BIN_DIR="${UV_INSTALL_DIR}/bin"

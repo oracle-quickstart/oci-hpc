@@ -13,8 +13,6 @@ hosts=$(scontrol show hostnames "$1")
 declare -A cluster_hosts
 declare -A cluster_types
 
-source /etc/os-release
-
 # Group hosts by their partition (cluster name)
 for host in $hosts; do
     partition=$(sinfo -N -n "$host" -o "%P" -h | awk '{print $1}')
@@ -33,16 +31,16 @@ for cluster in "${!cluster_hosts[@]}"; do
     count=$(echo "$host_list" | tr ',' '\n' | wc -l)
     echo $(date)
     echo $host_list $instance_type $count
-    if /config/venv/${ID^}_${VERSION_ID}_$(uname -m)/oci/bin/python3 /config/mgmt/manage.py clusters list --format json | jq -e ".[] | select(. == \"$cluster\")" > /dev/null; then
+    if /opt/oci-hpc/bin/mgmt clusters list --format json | jq -e ".[] | select(. == \"$cluster\")" > /dev/null; then
         echo "Adding nodes to existing cluster: $cluster"
 	echo "$(date) starting manage.py create/add"
-        /config/venv/${ID^}_${VERSION_ID}_$(uname -m)/oci/bin/python3 /config/mgmt/manage.py clusters add node --cluster "$cluster" --count "$count" --names "$host_list"
+        /opt/oci-hpc/bin/mgmt clusters add node --cluster "$cluster" --count "$count" --names "$host_list"
 	rc=$?
 	echo "$(date) manage.py finished rc=$rc"
     else
         echo "Creating new cluster: $cluster"
 	echo "$(date) starting manage.py create/add"
-        /config/venv/${ID^}_${VERSION_ID}_$(uname -m)/oci/bin/python3 /config/mgmt/manage.py clusters create --cluster "$cluster" --count "$count" --instancetype "$instance_type" --names "$host_list"
+        /opt/oci-hpc/bin/mgmt clusters create --cluster "$cluster" --count "$count" --instancetype "$instance_type" --names "$host_list"
         rc=$?
         echo "$(date) manage.py finished rc=$rc"
     fi

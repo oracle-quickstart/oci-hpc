@@ -1,0 +1,60 @@
+---
+- name: Create lifecycle installation directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "/opt/oci-hpc/node-lifecycle", mode: "0755" }
+    - { path: "/etc/oci-hpc/node-lifecycle", mode: "0700" }
+
+- name: Install lifecycle exporter and schema assets
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "/opt/oci-hpc/node-lifecycle/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: export.py, dest: export.py }
+    - { src: managed-schema.sql, dest: managed-schema.sql }
+    - { src: config.example.json, dest: config.example.json }
+    - { src: "{{ role_path }}/../grafana/files/node-lifecycle.sql", dest: node-lifecycle.sql }
+
+- name: Inspect existing exporter unit
+  ansible.builtin.stat:
+    path: /etc/systemd/system/node-lifecycle-export.service
+  register: node_lifecycle_existing_service
+
+- name: Install disabled-by-default exporter units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - node-lifecycle-export.service
+    - node-lifecycle-export.timer
+  register: node_lifecycle_units
+
+- name: Reload lifecycle systemd units
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: node_lifecycle_units.changed
+
+- name: Leave new exporter stopped and disabled
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - node-lifecycle-export.timer
+    - node-lifecycle-export.service
+  when: not node_lifecycle_existing_service.stat.exists
+
+- name: Configure controller database access for Node Lifecycle
+  ansible.builtin.include_tasks: database.yml
+  when: cluster_monitoring | default(false) | bool

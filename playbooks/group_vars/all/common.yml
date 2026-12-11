@@ -5,26 +5,17 @@ ssl_cert_group: ssl
 
 thirdparty_root_path: "/config/3rdparty"
 thirdparty_arch_path: "{{ thirdparty_root_path }}/{{ ansible_facts['architecture'] }}"
-uv_wrapper_path: "/config/bin/uv_wrapper.sh"
 
-fss_home_marker_path: "/config/logs/fss-home-ready.marker"
+fss_home_marker_path: "/config/logs/fss-home-{{ (home_source_host ~ ':' ~ home_source_path) | hash('sha256') }}.marker"
 
-venv_path: >-
+fss_home_subdirectory: >-
   {{
-    (
-      "/config/venv/" ~
-      ansible_facts['distribution'] ~ "_" ~
-      ansible_facts['distribution_version'] ~ "_" ~
-      ansible_facts['architecture'] ~
-      "/oci"
-    )
-    if ansible_facts['distribution'] == 'Ubuntu'
-    else (
-      "/config/venv/Ol_" ~
-      ansible_facts['distribution_version'] ~ "_" ~
-      ansible_facts['architecture'] ~
-      "/oci"
-    )
-    if ansible_facts['distribution'] == 'OracleLinux'
-    else ""
+    home_source_path.rstrip('/')[(nfs_source_path.rstrip('/') | length):]
+    if add_nfs | bool and nfs_source_host == home_source_host
+    and home_source_path.rstrip('/').startswith(nfs_source_path.rstrip('/') ~ '/')
+    else ''
   }}
+
+venv_path: "/opt/oci-hpc/venv"
+uv_cache_path: "/opt/oci-hpc/cache/uv"
+mgmt_path: "/opt/oci-hpc/bin/mgmt"

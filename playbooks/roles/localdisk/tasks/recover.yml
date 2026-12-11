@@ -76,11 +76,12 @@
   loop: "{{ nvme_devices }}"
   failed_when: false
 
+# This array is recreated and formatted as XFS below; skip the initial RAID10 mirror sync.
 - name: Create RAID array
   ansible.builtin.shell: >-
-                        yes | mdadm --create /dev/md0 \
-                        {% if redundancy | bool %}--level=10{% else %}--level=0{% endif %} \
-                        --raid-devices={{ nvmes | count }} {{ nvme_devices | join(' ') }}
+    yes | mdadm --create /dev/md0
+    {% if redundancy | bool %}--level=10 --assume-clean{% else %}--level=0{% endif %}
+    --raid-devices={{ nvmes | count }} {{ nvme_devices | join(' ') }}
 
 - name: Create XFS filesystem
   ansible.builtin.command: "mkfs.xfs -f /dev/md0"
@@ -97,6 +98,9 @@
     fstype: xfs
     opts: defaults,nofail,noatime,discard
     state: mounted
+
+- name: Configure RAID soft reboot handling
+  ansible.builtin.include_tasks: power_key.yml
 
 - name: Set permissions
   ansible.builtin.file:
@@ -119,14 +123,6 @@
   ansible.builtin.copy:
     content: "{{ array_details.stdout }}\n"
     dest: /etc/mdadm/mdadm.conf
-
-- name: Rebuild initramfs (Ubuntu)
-  ansible.builtin.command: update-initramfs -k all -u
-  when: ansible_facts['distribution'] == "Ubuntu"
-
-- name: Rebuild initramfs (RHEL/Rocky)
-  ansible.builtin.command: dracut --force
-  when: ansible_facts['os_family'] == "RedHat"
 
 - name: Verify recovery
   ansible.builtin.command: "df -h {{ nvme_path_edited }}"

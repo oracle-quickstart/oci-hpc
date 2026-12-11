@@ -46,13 +46,13 @@ Slurm job output and error logs are generated on a per-job basis and are written
 Passive health checks allow you to verify the status of critical hardware components, such as RDMA interfaces and GPUs, without consuming significant compute resources. These checks can be safely run on busy compute nodes and are useful for routine monitoring or pre-job validation. To perform a passive health check, run the following command on any compute node:
 
 ```bash
-sudo python3 /opt/oci-hpc/healthchecks/check_gpu_setup.py
+sudo /opt/oci-hpc/healthchecks/check_gpu_setup
 ```
 This script inspects the GPU drivers, CUDA environment, and RDMA interfaces, reporting any configuration issues or hardware problems that could impact cluster performance.
 
 #### Example output:
 ```bash
-ubuntu@gpu-3505:~$ sudo python3 /opt/oci-hpc/healthchecks/check_gpu_setup.py
+ubuntu@gpu-3505:~$ sudo /opt/oci-hpc/healthchecks/check_gpu_setup
 2026-01-16 15:36:52,635 - INFO - Started GPU host setup check at: 2026-01-16-153652
 2026-01-16 15:36:52,636 - INFO - Node details: gpu-3505 - BM Instance: 2218XCR07A - BM.GPU.B4.8
 2026-01-16 15:36:52,636 - INFO - Node details: ocid1.instance.oc1.ap-melbourne-1.anwwkljr2bemolacl3iuncuornixlah6xjebbbwo6ihr4rcrl5olsn2vxv7q
@@ -82,14 +82,14 @@ ubuntu@gpu-3505:~$
 Active health checks are designed to validate the functional readiness of compute nodes by running lightweight test workloads that exercise GPUs, RDMA, and related system components. To run the active health checks directly on a node, execute the following command:
 
 ```bash
-sudo python3 /opt/oci-hpc/healthchecks/active_healthcheck.py
+sudo /opt/oci-hpc/healthchecks/active_healthcheck
 ```
 
 #### Example output:
 
 ```bash
 ubuntu@gpu-3505:~$
-ubuntu@gpu-3505:~$ sudo python3 /opt/oci-hpc/healthchecks/active_healthcheck.py
+ubuntu@gpu-3505:~$ sudo /opt/oci-hpc/healthchecks/active_healthcheck
 2026-01-16 15:40:25,283 - INFO - Started GPU active healthcheck at: 2026-01-16-154025
 2026-01-16 15:40:25,283 - INFO - Node details: gpu-3505 - BM Instance: 2218XCR07A - ocid1.instance.oc1.ap-melbourne-1.anwwkljr2bemolacl3iuncuornixlah6xjebbbwo6ihr4rcrl5olsn2vxv7q - BM.GPU.B4.8
 2026-01-16 15:40:46,024 - INFO - gpu-3505 - NCCL Test Succeeded: NCCL Test Succeeded: Avg bus bandwidth is 230.167
@@ -258,7 +258,7 @@ The script classifies nodes into the following categories based on test results:
 
 
 #### Automated Execution
-The `/opt/oci-hpc/healthchecks/ncclscout.py` script is executed automatically as part of the Slurm job prolog and is also run periodically on idle or drained nodes every five minutes, as configured by the `HealthCheckInterval` parameter in `/etc/slurm/slurm.conf`. This ensures continuous validation of GPU and NCCL health across the cluster without impacting active workloads.
+The `/opt/oci-hpc/healthchecks/check_gpu_setup` command is invoked by the Slurm healthcheck hook as part of the job prolog and periodically every five minutes, as configured by the `HealthCheckInterval` parameter in `/etc/slurm/slurm.conf`. This validates GPU and RDMA configuration across the cluster.
 
 
 ### Slurm Reservation
@@ -295,10 +295,9 @@ The OCI HPC Stack is built using a combination of core Oracle Cloud Infrastructu
 * [Events](https://docs.oracle.com/en-us/iaas/Content/Events/Concepts/eventsoverview.htm)
 * [Functions](https://docs.oracle.com/en-us/iaas/Content/Functions/Concepts/functionsoverview.htm)
 * [Queue](https://docs.oracle.com/en-us/iaas/Content/queue/overview.htm)  
-* [Oracle registry](https://docs.oracle.com/en-us/iaas/Content/Registry/Concepts/registryoverview.htm)
-* [Auth Token](https://docs.oracle.com/en-us/iaas/Content/Registry/Tasks/registrygettingauthtoken.htm)
 * Storage
   * [Block Volume](https://docs.oracle.com/en-us/iaas/Content/Block/Concepts/overview.htm)
   * [File System Service](https://docs.oracle.com/en-us/iaas/Content/File/Concepts/filestorageoverview.htm)
+  * [Object Storage](https://docs.oracle.com/en-us/iaas/Content/Object/Concepts/objectstorageoverview.htm)
 * [Private Endpoint](https://docs.oracle.com/en-us/iaas/Content/ResourceManager/Tasks/private-endpoints.htm) 
 * [MySQL Database](https://docs.oracle.com/en-us/iaas/mysql-database/home.htm) 

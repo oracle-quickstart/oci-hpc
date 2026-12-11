@@ -1,9 +1,11 @@
 from ClusterShell.NodeSet import NodeSet
 from ClusterShell.Task import task_self
+from ClusterShell.Event import EventHandler
 from concurrent.futures import ProcessPoolExecutor
 from lib.ociwrap import get_host_api_dict, list_instance_maintenance_events, get_instance_maintenance_event, reschedule_instance_maintenance_event
 from lib.database import get_all_nodes, db_update_node, get_controller_node, db_get_latest_healthchecks, db_create_healthcheck, db_update_healthcheck
 import configparser
+import click
 from enum import Enum
 import os
 import re
@@ -64,19 +66,104 @@ def run_reset_gpus(node, clush_parallel_executions=10):
     task.run(command, nodes=nodes)
     logger.info("GPU reset script was run. Logs are available at /var/log/healthchecks/latest_gpu_reset.log.")
 
-def run_command(nodes,command,print_output=False,clush_parallel_executions=10):
-    logger.debug(f"Running command {command} on: {NodeSet(','.join([node.ip_address for node in nodes]))}")
+class _CommandProgress(EventHandler):
+    """Report remote command completions without changing fanout scheduling."""
+
+    def __init__(self, targets, batch_size):
+        self.targets = set(targets)
+        self.batch_size = batch_size
+        self.completed = set()
+        self.failed = 0
+
+    def _report(self):
+        logger.info(
+            "Progress: %s/%s nodes completed; %s failed",
+            len(self.completed), len(self.targets), self.failed,
+        )
+
+    def _record(self, node, failed):
+        self.completed.add(node)
+        self.failed += failed
+        if len(self.completed) % self.batch_size == 0:
+            self._report()
+
+    def ev_hup(self, worker, node, rc):
+        self._record(node, failed=rc != 0)
+
+    def ev_close(self, worker, timedout):
+        # Timeouts and nodes without exit codes may not generate ev_hup.
+        for node in sorted(self.targets - self.completed):
+            self._record(node, failed=True)
+        if len(self.completed) % self.batch_size:
+            self._report()
+
+
+def run_command(
+    nodes, command, print_output=False, clush_parallel_executions=10,
+):
+    targets = NodeSet(",".join(node.ip_address for node in nodes))
+    logger.debug("Running command %s on: %s", command, targets)
     task = task_self()
-    task.set_info("fanout", clush_parallel_executions) 
-    task.shell(command, nodes=NodeSet(','.join([node.ip_address for node in nodes])))
+    task.set_info("fanout", clush_parallel_executions)
+    progress = _CommandProgress(targets, clush_parallel_executions)
+    worker = task.shell(command, nodes=targets, stderr=True, handler=progress)
     task.run()
-    if print_output:
-        for node in nodes:
-            logger.info(f"Output from {node.hostname}: ")
-            logger.info(f"{task.node_buffer(node.ip_address).decode().strip()}\n")
-            logger.info("------------------------------------------------------------------------------------------------")
-    else:
-        logger.info("Command is done, logs are available at /config/logs/")
+
+    return_codes = dict(worker.iter_node_retcodes())
+    timed_out = set(worker.iter_keys_timeout())
+    failed_nodes = []
+
+    for node in nodes:
+        address = node.ip_address
+        return_code = return_codes.get(address)
+
+        if address in timed_out:
+            status = "timed out"
+        elif return_code is None:
+            status = "no exit code received"
+        elif return_code != 0:
+            status = f"exit code {return_code}"
+        else:
+            status = None
+
+        if status is not None:
+            failed_nodes.append(node.hostname)
+            logger.error(
+                "Command failed on %s (%s): %s",
+                node.hostname, address, status,
+            )
+
+        if status is not None or print_output:
+            log = logger.error if status is not None else logger.info
+            has_output = False
+
+            for stream, buffer in (
+                ("stdout", worker.node_buffer(address)),
+                ("stderr", worker.node_error(address)),
+            ):
+                if buffer:
+                    has_output = True
+                    log(
+                        "%s from %s (%s):\n%s",
+                        stream,
+                        node.hostname,
+                        address,
+                        buffer.decode("utf-8", errors="replace").rstrip(),
+                    )
+
+            if not has_output:
+                log(
+                    "No output captured from %s (%s)",
+                    node.hostname, address,
+                )
+
+    if failed_nodes:
+        raise click.ClickException(
+            f"Command failed on {len(failed_nodes)} node(s): "
+            + ", ".join(failed_nodes)
+        )
+
+    logger.info("Command completed successfully on all targeted nodes.")
 
 
 MANAGED_HOSTS_START = "# mgmt-managed-hosts - start"
@@ -203,7 +290,7 @@ def rescan_vcns_from_inventory(manage_hosts: bool=False, cfg: Optional[Dict]=Non
 
 
 def run_ansible(controller_name):
-    command = ". /etc/os-release; /config/venv/${ID^}_${VERSION_ID}_$(uname -m)/oci/bin/ansible-playbook /config/playbooks/manage_nodes.yml"
+    command = "/opt/oci-hpc/venv/bin/ansible-playbook /config/playbooks/manage_nodes.yml"
 
     try:
         result = subprocess.run(
@@ -235,7 +322,7 @@ def run_ansible(controller_name):
         return False
 
 def run_ansible_slurm_reconcile(controller_name):
-    command = ". /etc/os-release; /config/venv/${ID^}_${VERSION_ID}_$(uname -m)/oci/bin/ansible-playbook /config/playbooks/slurm_reconcile.yml"
+    command = "/opt/oci-hpc/venv/bin/ansible-playbook /config/playbooks/slurm_reconcile.yml"
 
     try:
         logger.info("Starting Slurm reconcile: %s", command)
@@ -724,6 +811,7 @@ def update_slurm_node_state(node, state, reason=None):
 
 
 MAINTENANCE_EVENT_STATES_EXCLUDED_FROM_GENERAL_SELECTION = {"FAILED", "CANCELED"}
+ACTIVE_MAINTENANCE_EVENT_STATES = {"SCHEDULED", "STARTED", "PROCESSING"}
 MAINTENANCE_EVENT_STATE_PRIORITY = {
     "PROCESSING": 0,
     "STARTED": 1,
@@ -862,6 +950,17 @@ def _select_instance_maintenance_event(events):
     ]
     if not candidates:
         return None
+
+    # An active termination must not be hidden by a separate repair event.
+    terminate_events = [
+        event
+        for event in candidates
+        if getattr(event, "display_name", None) == "TERMINATE"
+        and str(getattr(event, "lifecycle_state", "")).upper()
+        in ACTIVE_MAINTENANCE_EVENT_STATES
+    ]
+    if terminate_events:
+        candidates = terminate_events
 
     eligible_future_scheduled_events = [
         event
@@ -1048,9 +1147,11 @@ def _select_instance_maintenance_event_for_node(node, events):
         return selected
 
     # A new active IME takes precedence over the canceled/failed stored event.
-    if selected and str(getattr(selected, "lifecycle_state", "")).upper() in {
-        "SCHEDULED", "STARTED", "PROCESSING"
-    }:
+    if (
+        selected
+        and str(getattr(selected, "lifecycle_state", "")).upper()
+        in ACTIVE_MAINTENANCE_EVENT_STATES
+    ):
         return selected
 
     latest_succeeded = max(
@@ -1094,7 +1195,7 @@ def _slurm_state_is_drained(slurm_state):
         component.strip()
         for component in re.split(r"[+,]", str(slurm_state or "").lower())
     }
-    return "drain" in state_components
+    return bool(state_components & {"drain", "draining", "drained"})
 
 
 def _maintenance_events_by_instance(node_list, nodes_by_ocid):
@@ -1259,12 +1360,18 @@ def _handle_maintenance_event(
 ):
     display_name = getattr(event, "display_name", None)
     lifecycle_state = str(getattr(event, "lifecycle_state", "")).upper()
+    if display_name == "TERMINATE":
+        if lifecycle_state in ACTIVE_MAINTENANCE_EVENT_STATES:
+            # Termination must drain regardless of repair maintenance policy.
+            return _handle_active_maintenance_event(node, event, slurm_info, True)
+        return event
+
     slurm_state = slurm_info.get("state") if slurm_info else None
     slurm_reason = str(slurm_info.get("reason") or "").lower() if slurm_info else ""
     manage_event_slurm = drain_node
     maintenance_should_own_slurm = (
         manage_event_slurm
-        and lifecycle_state in {"SCHEDULED", "STARTED", "PROCESSING"}
+        and lifecycle_state in ACTIVE_MAINTENANCE_EVENT_STATES
         and slurm_info
         and (
             not _slurm_state_is_drained(slurm_state)
@@ -1444,14 +1551,14 @@ def run_multi_node_active_hc(nodes,exclude_node=None,reservation_id=None):
         gpu_count = _multi_node_healthcheck_gpu_count(nodes)
         if exclude_node is None:
             if reservation_id is None:
-                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"--deadline=now+5minutes","--time=4:00",healthcheck_script]       
+                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"--deadline=now+7minutes","--time=00:06:00",healthcheck_script]
             else:
-                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"--reservation",reservation_id,"--deadline=now+5minutes","--time=00:04:00",healthcheck_script] 
+                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"--reservation",reservation_id,"--deadline=now+7minutes","--time=00:06:00",healthcheck_script]
         else:
             if reservation_id is None:
-                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"-x",exclude_node,"--deadline=now+5minutes","--time=00:04:00",healthcheck_script] 
+                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"-x",exclude_node,"--deadline=now+7minutes","--time=00:06:00",healthcheck_script]
             else:
-                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"-x",exclude_node,"--reservation",reservation_id,"--deadline=now+5minutes","--time=00:04:00",healthcheck_script] 
+                cmd=["sbatch","-N","2","-p",hc_partition[0],"--ntasks-per-node",gpu_count,"--gpus-per-node",gpu_count,"-w",hostnames,"-x",exclude_node,"--reservation",reservation_id,"--deadline=now+7minutes","--time=00:06:00",healthcheck_script]
         logger.debug(f"Running command: {' '.join(cmd)}")
         results = subprocess.run(cmd)
         if results.returncode != 0:

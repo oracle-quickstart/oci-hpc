@@ -28,5 +28,6 @@ objectClass: olcOverlayConfig
 objectClass: olcRefintConfig
 objectClass: top
 olcOverlay: {1}refint
-olcRefintAttribute: memberof member
+olcRefintAttribute: memberof
+olcRefintAttribute: member
 

@@ -4,8 +4,8 @@ locals {
   mp_controller_listing_id = var.controller_image_source == "Marketplace" ? substr(var.controller_image_marketplace_listing, 0, 3) == "HPC" ? var.marketplace_listing_id_HPC : var.marketplace_listing_id_GPU : ""
   // mp_login_listing_id      = var.use_marketplace_image_login ? substr(var.marketplace_listing_login, 0, 3) == "HPC" ? var.marketplace_listing_id_HPC : var.marketplace_listing_id_GPU : ""
   // mp_monitoring_listing_id = var.use_marketplace_image_monitoring ? substr(var.marketplace_listing_monitoring, 0, 3) == "HPC" ? var.marketplace_listing_id_HPC : var.marketplace_listing_id_GPU : ""
-  mp_version_id            = var.marketplace_version_id[var.compute_image_marketplace_listing]
-  mp_controller_version_id = var.marketplace_version_id[var.controller_image_marketplace_listing]
+  mp_version_id            = var.compute_image_source == "Marketplace" ? var.marketplace_version_id[var.compute_image_marketplace_listing] : null
+  mp_controller_version_id = var.controller_image_source == "Marketplace" ? var.marketplace_version_id[var.controller_image_marketplace_listing] : null
   // mp_login_version_id      = var.marketplace_version_id[var.marketplace_listing_login]
   // mp_monitoring_version_id = var.marketplace_version_id[var.marketplace_listing_monitoring]
 }

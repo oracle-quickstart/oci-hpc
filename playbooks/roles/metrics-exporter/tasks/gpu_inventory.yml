@@ -1,0 +1,24 @@
+---
+- name: Validate shape-derived expected GPU count
+  ansible.builtin.assert:
+    that:
+      - shape.split('.')[-1] | int > 0
+    fail_msg: "Cannot derive expected GPU count from {{ shape }}"
+
+- name: Ensure node exporter textfile directory exists
+  become: true
+  ansible.builtin.file:
+    path: /var/lib/node_exporter/textfile_collector
+    state: directory
+    owner: "{{ prometheus_user }}"
+    group: "{{ prometheus_user }}"
+    mode: "0755"
+
+- name: Publish expected GPU count from instance shape
+  become: true
+  ansible.builtin.template:
+    src: gpu_expected_count.prom.j2
+    dest: /var/lib/node_exporter/textfile_collector/gpu_expected_count.prom
+    owner: "{{ prometheus_user }}"
+    group: "{{ prometheus_user }}"
+    mode: "0644"

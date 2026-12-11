@@ -1,52 +1,8 @@
 ---
-- name: Install dependencies
-  become: true
-  ansible.builtin.package:
-    name: "{{ dependencies }}"
-    state: present
-
-- name: Cache Go tarballs once per architecture
-  ansible.builtin.include_role:
-    name: safe_cache
-    apply:
-      delegate_to: localhost
-      run_once: true
-  vars:
-    safe_cache_url: "{{ ansible_facts['oci_versions'].metrics_exporter.go[item].url }}"
-    safe_cache_dest: "{{ ansible_facts['oci_versions'].metrics_exporter.go[item].cache }}"
-  loop: "{{ metrics_exporter_target_architectures }}"
-  run_once: true
-
-- name: Remove old Go installation
-  become: true
-  ansible.builtin.file:
-    path: "{{ go_install_dir }}/go"
-    state: absent
-
-- name: Extract Go tarball from shared storage
-  become: true
-  ansible.builtin.unarchive:
-    src: "{{ ansible_facts['oci_versions'].metrics_exporter.go.cache }}"
-    dest: "{{ go_install_dir }}"
-    remote_src: true
-
-- name: Ensure Go binary path is in PATH
-  become: true
-  ansible.builtin.lineinfile:
-    path: /etc/profile.d/go.sh
-    line: "export PATH=$PATH:{{ go_path }}"
-    create: true
-    state: present
-
-- name: Check if dcgm-exporter file already exists
-  ansible.builtin.stat:
-    path: "{{ dcgm_build_path }}"
-  register: dcgm_exporter
-
+# The image owns DCGM; read its version without changing it.
 - name: Get current DCGM version
   become: true
-  ansible.builtin.command:
-    cmd: dcgmi -v
+  ansible.builtin.command: dcgmi -v
   register: dcgm_version_command
   changed_when: false
   failed_when: false
@@ -54,124 +10,461 @@
 - name: Extract DCGM version
   ansible.builtin.set_fact:
     dcgm_version: >-
-      {{
-        (
-          dcgm_version_command.stdout_lines
-          | select('search', 'Version')
-          | first
-          | default('', true)
-        ).split(':')
-        | last
-        | trim
-      }}
+      {{ ((dcgm_version_command.stdout_lines | select('search', 'Version') | first
+           | default('', true)).split(':') | last | trim)
+         if dcgm_version_command.rc == 0 else '' }}
 
-- name: Set DCGM compatibility facts
-  ansible.builtin.set_fact:
-    dcgm_major_version: "{{ dcgm_version.split('.')[0] | default('0', true) }}"
-    dcgm_dev_count_supported: "{{ (dcgm_version | length > 0) and (dcgm_version is version('4.6.0', '<')) }}"
-
-- name: Require a parseable DCGM version
+- name: Require a readable DCGM version
   ansible.builtin.assert:
     that:
-      - dcgm_version | length > 0
-    fail_msg: >-
-      Unable to parse the installed DCGM version from `dcgmi -v`; refusing to
-      select a dcgm-exporter release.
-  when: not dcgm_exporter.stat.exists | bool
+      - dcgm_version_command.rc == 0
+      - dcgm_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+    fail_msg: "Cannot determine this node's DCGM version; dcgm-exporter was not changed."
 
-- name: Fetch and cache DCGM Exporter releases
-  ansible.builtin.shell:
-    cmd: |
-      if [ -f "{{ dcgm_release_cache_path }}" ]; then
-        cat "{{ dcgm_release_cache_path }}"
-      else
-        releases=$(curl -s https://api.github.com/repos/nvidia/dcgm-exporter/releases | jq -r '.[] | "\(.tag_name) \(.tarball_url)"')
-        tmp=$(mktemp "{{ dcgm_release_cache_path | dirname }}/.dcgm-releases.XXXXXX")
-        echo "$releases" > "$tmp"
-        mv "$tmp" "{{ dcgm_release_cache_path }}"
-        echo "$releases"
-      fi
-  register: dcgm_exporter_releases_result
-  run_once: true
-  when: not dcgm_exporter.stat.exists | bool
+- name: Require a supported exporter install method
+  ansible.builtin.assert:
+    that:
+      - dcgm_exporter_install_method in ['package', 'build']
 
-- name: Set DCGM Exporter releases fact
+- name: Initialize exporter selection
   ansible.builtin.set_fact:
-    dcgm_exporter_releases:
-      stdout_lines: "{{ dcgm_exporter_releases_result.stdout_lines | default([]) | select | list }}"
-  when: not dcgm_exporter.stat.exists | bool
+    dcgm_exporter_release: {}
+    dcgm_exporter_releases: []
+    dcgm_exporter_matching_releases: []
+    dcgm_exporter_existing_pair_tag: ""
+    dcgm_exporter_known_mismatch: false
 
-- name: Select appropriate DCGM Exporter version
+# A matching installed pair needs no package lookup on normal runs.
+- name: Check the installed exporter version
+  ansible.builtin.command: "{{ dcgm_exporter_binary_path }} --version"
+  register: dcgm_exporter_current_version
+  changed_when: false
+  failed_when: false
+
+- name: Recognize an installed exact DCGM and exporter pair
   ansible.builtin.set_fact:
-    dcgm_exporter_url: >-
-      {{
-        (
-          dcgm_exporter_releases.stdout_lines
-          | select('search', dcgm_version)
-          | first
-          | default(dcgm_exporter_releases.stdout_lines | first, true)
-        )
-        | split(' ') | last
-      }}
-  when: not dcgm_exporter.stat.exists | bool
+    dcgm_exporter_existing_pair_tag: >-
+      {{ (dcgm_exporter_current_version.stdout | default('')
+          | regex_search(dcgm_exporter_installed_pair_pattern)) | default('', true) }}
+  when: dcgm_exporter_current_version.rc == 0
 
-- name: Cache DCGM Exporter tarball
-  ansible.builtin.include_role:
-    name: safe_cache
-  vars:
-    safe_cache_url: "{{ dcgm_exporter_url }}"
-    safe_cache_dest: "{{ dcgm_tarball_path }}"
-  when: not dcgm_exporter.stat.exists | bool
+- name: Identify an installed exporter paired with another DCGM version
+  ansible.builtin.set_fact:
+    dcgm_exporter_known_mismatch: >-
+      {{ dcgm_exporter_current_version.rc == 0
+         and dcgm_exporter_current_version.stdout | default('') is search(dcgm_exporter_any_pair_pattern)
+         and dcgm_exporter_existing_pair_tag | length == 0 }}
 
-- name: Ensure dcgm-exporter build directory exists
-  ansible.builtin.file:
-    path: "{{ dcgm_build_path }}"
-    state: directory
-    mode: "0755"
-  when: not dcgm_exporter.stat.exists | bool
+- name: Reuse the installed pair on normal runs
+  ansible.builtin.set_fact:
+    dcgm_exporter_release:
+      tag_name: "{{ dcgm_exporter_existing_pair_tag }}"
+  when:
+    - dcgm_exporter_install_method == 'package'
+    - dcgm_exporter_existing_pair_tag | default('') | length > 0
 
-- name: Extract DCGM Exporter tarball
-  ansible.builtin.unarchive:
-    src: "{{ dcgm_tarball_path }}"
-    dest: "{{ dcgm_build_path }}"
-    extra_opts:
-      - "--strip-components=1"
-    remote_src: true
-  when: not dcgm_exporter.stat.exists | bool
+# Otherwise, select the release from NVIDIA metadata, never from an artifact name.
+- name: Read cached NVIDIA DCGM Exporter releases
+  when:
+    - not (dcgm_exporter_release | default({}))
+  block:
+    - name: Check whether this release index was already cached
+      ansible.builtin.stat:
+        path: "{{ dcgm_exporter_release_index_cache_path }}"
+      register: dcgm_exporter_index_existing
 
-- name: Build DCGM Exporter binary
-  ansible.builtin.command: make binary
-  args:
-    chdir: "{{ dcgm_build_path }}"
-  environment:
-    PATH: "{{ go_path }}:{{ ansible_facts['env']['PATH'] }}"
-  when: not dcgm_exporter.stat.exists | bool
+    - name: Cache NVIDIA release index
+      ansible.builtin.include_role:
+        name: safe_cache
+      vars:
+        safe_cache_url: "{{ ansible_facts['oci_versions'].metrics_exporter.dcgm_exporter.url }}"
+        safe_cache_dest: "{{ dcgm_exporter_release_index_cache_path }}"
 
-- name: Install DCGM Exporter
-  become: true
-  ansible.builtin.command: make install
-  args:
-    chdir: "{{ dcgm_build_path }}"
-  environment:
-    PATH: "{{ go_path }}:{{ ansible_facts['env']['PATH'] }}"
+    - name: Read NVIDIA release index
+      ansible.builtin.slurp:
+        src: "{{ dcgm_exporter_release_index_cache_path }}"
+      register: dcgm_exporter_release_index
 
-- name: Create systemd service for DCGM-Exporter
-  become: true
-  ansible.builtin.template:
-    src: dcgm-exporter.service.j2
-    dest: "{{ dcgm_service_path }}"
-  notify: Restart dcgm exporter
+    - name: Parse NVIDIA release index
+      ansible.builtin.set_fact:
+        dcgm_exporter_releases: "{{ dcgm_exporter_release_index.content | b64decode | from_json }}"
+  rescue:
+    - name: Continue if NVIDIA release index is unavailable
+      ansible.builtin.set_fact:
+        dcgm_exporter_releases: []
 
-- name: Template DCGM-Exporter counter configuration
-  become: true
-  ansible.builtin.template:
-    src: dcgm-counters.csv.j2
-    dest: "/etc/dcgm-counters.csv"
-  notify: Restart dcgm exporter
+- name: Find releases paired with this DCGM version
+  ansible.builtin.set_fact:
+    dcgm_exporter_matching_releases: >-
+      {{ (dcgm_exporter_releases | selectattr('tag_name', 'match', dcgm_exporter_paired_tag_pattern) | list)
+         + (dcgm_exporter_releases | selectattr('body', 'string')
+            | selectattr('body', 'search', dcgm_exporter_tested_dcgm_pattern) | list) }}
+  when:
+    - not dcgm_exporter_release
+    - dcgm_exporter_releases is sequence
+    - dcgm_exporter_releases is not string
+    - dcgm_exporter_releases is not mapping
 
-- name: Enable and start DCGM-Exporter service
+# Retry stale metadata once per hour when it has no pair for this node.
+- name: Refresh a stale NVIDIA release index once per cache interval
+  when:
+    - not (dcgm_exporter_release | default({}))
+    - dcgm_exporter_matching_releases | length == 0
+    - dcgm_exporter_index_existing.stat.exists | default(false)
+  block:
+    - name: Check when the release index was last refreshed
+      ansible.builtin.stat:
+        path: "{{ dcgm_exporter_release_index_cache_path }}"
+      register: dcgm_exporter_refresh_marker
+
+    - name: Refresh the stale release index under a shared lock
+      when: >-
+        not dcgm_exporter_refresh_marker.stat.exists
+        or (ansible_date_time.epoch | int - dcgm_exporter_refresh_marker.stat.mtime | default(0) | int) >= 3600
+      block:
+        # mkdir is atomic on /config, so only one node calls the NVIDIA API.
+        - name: Acquire the release index refresh lock
+          ansible.builtin.command:
+            argv: [mkdir, "{{ dcgm_exporter_release_index_cache_path }}.refresh.lock"]
+          environment:
+            LC_ALL: C
+          register: dcgm_exporter_refresh_lock
+          changed_when: dcgm_exporter_refresh_lock.rc == 0
+          failed_when: dcgm_exporter_refresh_lock.rc != 0 and 'File exists' not in dcgm_exporter_refresh_lock.stderr
+
+        - name: Refresh while holding the release index lock
+          when: dcgm_exporter_refresh_lock.rc == 0
+          block:
+            - name: Recheck when the index was last refreshed
+              ansible.builtin.stat:
+                path: "{{ dcgm_exporter_release_index_cache_path }}"
+              register: dcgm_exporter_locked_refresh_marker
+
+            - name: Fetch the release index when still stale
+              ansible.builtin.uri:
+                url: "{{ ansible_facts['oci_versions'].metrics_exporter.dcgm_exporter.url }}"
+                return_content: true
+              register: dcgm_exporter_release_refresh
+              changed_when: false
+              failed_when: false
+              when: >-
+                not dcgm_exporter_locked_refresh_marker.stat.exists
+                or (ansible_date_time.epoch | int - dcgm_exporter_locked_refresh_marker.stat.mtime | default(0) | int) >= 3600
+
+            - name: Atomically update the cached release index
+              ansible.builtin.copy:
+                content: "{{ dcgm_exporter_release_refresh.content }}"
+                dest: "{{ dcgm_exporter_release_index_cache_path }}"
+                mode: "0644"
+              when:
+                - dcgm_exporter_release_refresh is not skipped
+                - dcgm_exporter_release_refresh.status | default(0) == 200
+                - dcgm_exporter_release_refresh.json is defined
+                - dcgm_exporter_release_refresh.json is sequence
+                - dcgm_exporter_release_refresh.json is not string
+                - dcgm_exporter_release_refresh.json is not mapping
+
+            - name: Record the release refresh attempt
+              ansible.builtin.file:
+                path: "{{ dcgm_exporter_release_index_cache_path }}"
+                state: touch
+                mode: "0644"
+              when: dcgm_exporter_release_refresh is not skipped
+          always:
+            - name: Release the release index lock
+              ansible.builtin.file:
+                path: "{{ dcgm_exporter_release_index_cache_path }}.refresh.lock"
+                state: absent
+
+        - name: Wait for the other node's index refresh
+          ansible.builtin.wait_for:
+            path: "{{ dcgm_exporter_release_index_cache_path }}.refresh.lock"
+            state: absent
+            timeout: 120
+            msg: "Timed out waiting for {{ dcgm_exporter_release_index_cache_path }}.refresh.lock."
+          when: dcgm_exporter_refresh_lock.rc != 0
+
+    - name: Read the updated NVIDIA release index
+      block:
+        - name: Load the updated index
+          ansible.builtin.slurp:
+            src: "{{ dcgm_exporter_release_index_cache_path }}"
+          register: dcgm_exporter_updated_index
+
+        - name: Parse the updated index
+          ansible.builtin.set_fact:
+            dcgm_exporter_releases: "{{ dcgm_exporter_updated_index.content | b64decode | from_json }}"
+      rescue:
+        - name: Continue when no release index is available
+          ansible.builtin.set_fact:
+            dcgm_exporter_releases: []
+
+- name: Select the paired exporter release
+  ansible.builtin.set_fact:
+    dcgm_exporter_release: >-
+      {{ ((dcgm_exporter_releases | selectattr('tag_name', 'match', dcgm_exporter_paired_tag_pattern) | list)
+          + (dcgm_exporter_releases | selectattr('body', 'string')
+             | selectattr('body', 'search', dcgm_exporter_tested_dcgm_pattern) | list))
+         | first | default({}, true) }}
+  when:
+    - not dcgm_exporter_release
+    - dcgm_exporter_releases is sequence
+    - dcgm_exporter_releases is not string
+    - dcgm_exporter_releases is not mapping
+
+# Keep an unverified image exporter running when no release is available.
+- name: Report that no paired DCGM Exporter release is available
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: No published dcgm-exporter release was found for DCGM {{ dcgm_version | default('unknown', true) }}.
+      Exporter installation was skipped instead of installing an unpaired release.
+  when:
+    - not (dcgm_exporter_release | default({}))
+    - dcgm_exporter_existing_pair_tag | length == 0
+
+- name: Report that explicit source repair needs release metadata
+  ansible.builtin.debug:
+    msg: "A paired binary is installed, but source repair needs NVIDIA release metadata; no binary was changed."
+  when:
+    - dcgm_exporter_install_method == 'build'
+    - not dcgm_exporter_release
+    - dcgm_exporter_existing_pair_tag | length > 0
+
+- name: Inspect services when no paired exporter is available
+  ansible.builtin.service_facts:
+  when:
+    - not (dcgm_exporter_release | default({}))
+
+- name: Stop DCGM Exporter services with a proven DCGM mismatch
   become: true
   ansible.builtin.systemd:
-    name: dcgm-exporter
-    enabled: true
-    state: started
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - dcgm-exporter
+    - nvidia-dcgm-exporter
+  when:
+    - not (dcgm_exporter_release | default({}))
+    - dcgm_exporter_known_mismatch | bool
+    - "(item ~ '.service') in ansible_facts.services"
+
+# One verified binary is shared by nodes with this OS, architecture, and release.
+- name: Install the paired DCGM Exporter
+  when: dcgm_exporter_release | length > 0
+  block:
+    - name: Set the selected exporter release tag
+      ansible.builtin.set_fact:
+        dcgm_exporter_release_tag: "{{ dcgm_exporter_release.tag_name }}"
+
+    - name: Check whether the installed binary matches the release
+      ansible.builtin.set_fact:
+        dcgm_exporter_installed_release_matches: >-
+          {{ dcgm_exporter_current_version.rc == 0
+             and dcgm_exporter_current_version.stdout | default('') is search(dcgm_exporter_version_pattern) }}
+
+    - name: Check package ownership before replacing the binary
+      ansible.builtin.package_facts:
+        manager: auto
+      when: not dcgm_exporter_installed_release_matches or dcgm_exporter_install_method == 'build'
+
+    - name: Check the shared binary version
+      ansible.builtin.command: "{{ dcgm_exporter_cached_binary_path }} --version"
+      register: dcgm_exporter_cached_binary_version
+      changed_when: false
+      failed_when: false
+      when: not dcgm_exporter_installed_release_matches
+
+    - name: Decide whether this node needs a shared binary
+      ansible.builtin.set_fact:
+        dcgm_exporter_binary_needed: >-
+          {{ dcgm_exporter_install_method == 'build'
+             or (not dcgm_exporter_installed_release_matches
+                 and (dcgm_exporter_cached_binary_version.rc | default(1) != 0
+                      or dcgm_exporter_cached_binary_version.stdout | default('')
+                         is not search(dcgm_exporter_version_pattern))) }}
+
+    # Only the lock owner downloads or publishes; waiting nodes reuse /config.
+    - name: Publish the paired binary when needed
+      when: dcgm_exporter_binary_needed | bool
+      block:
+        - name: Ensure the shared binary directory exists
+          ansible.builtin.file:
+            path: "{{ dcgm_exporter_cache_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Acquire the shared publication lock
+          ansible.builtin.command:
+            argv: [mkdir, "{{ dcgm_exporter_cache_dir }}/publish.lock"]
+          environment:
+            LC_ALL: C
+          register: dcgm_exporter_publish_lock
+          changed_when: dcgm_exporter_publish_lock.rc == 0
+          failed_when: dcgm_exporter_publish_lock.rc != 0 and 'File exists' not in dcgm_exporter_publish_lock.stderr
+
+        - name: Publish while holding the lock
+          when: dcgm_exporter_publish_lock.rc == 0
+          block:
+            - name: Check the binary published by another node
+              ansible.builtin.command: "{{ dcgm_exporter_cached_binary_path }} --version"
+              register: dcgm_exporter_locked_binary_version
+              changed_when: false
+              failed_when: false
+              when: dcgm_exporter_install_method == 'package'
+
+            - name: Decide whether the package binary must be published
+              ansible.builtin.set_fact:
+                dcgm_exporter_cached_binary_invalid: >-
+                  {{ dcgm_exporter_locked_binary_version.rc | default(1) != 0
+                     or dcgm_exporter_locked_binary_version.stdout | default('')
+                        is not search(dcgm_exporter_version_pattern) }}
+              when: dcgm_exporter_install_method == 'package'
+
+            - name: Extract and publish a matching NVIDIA package
+              ansible.builtin.include_tasks: dcgm_exporter_package.yml
+              when:
+                - dcgm_exporter_install_method == 'package'
+                - dcgm_exporter_cached_binary_invalid | bool
+
+            - name: Build and publish source when the package is missing, fails, or repair requests it
+              ansible.builtin.include_tasks: dcgm_exporter_build.yml
+              when: >-
+                dcgm_exporter_install_method == 'build'
+                or (dcgm_exporter_install_method == 'package'
+                    and dcgm_exporter_cached_binary_invalid | bool
+                    and (dcgm_exporter_package_version | default('') | length == 0
+                         or dcgm_exporter_package_failed | default(false) | bool))
+          always:
+            - name: Release the shared publication lock
+              ansible.builtin.file:
+                path: "{{ dcgm_exporter_cache_dir }}/publish.lock"
+                state: absent
+
+        - name: Recheck the binary published by another node
+          ansible.builtin.command: "{{ dcgm_exporter_cached_binary_path }} --version"
+          register: dcgm_exporter_waiting_binary_version
+          changed_when: false
+          failed_when: false
+          when:
+            - dcgm_exporter_publish_lock.rc != 0
+            - dcgm_exporter_install_method == 'package'
+
+        - name: Decide whether to wait for the publisher
+          ansible.builtin.set_fact:
+            dcgm_exporter_wait_for_publish: >-
+              {{ dcgm_exporter_install_method == 'build'
+                 or dcgm_exporter_waiting_binary_version.rc | default(1) != 0
+                 or dcgm_exporter_waiting_binary_version.stdout | default('')
+                    is not search(dcgm_exporter_version_pattern) }}
+          when: dcgm_exporter_publish_lock.rc != 0
+
+        - name: Inspect the publication lock before waiting
+          ansible.builtin.stat:
+            path: "{{ dcgm_exporter_cache_dir }}/publish.lock"
+          register: dcgm_exporter_waiting_lock
+          when:
+            - dcgm_exporter_publish_lock.rc != 0
+            - dcgm_exporter_wait_for_publish | bool
+
+        - name: Fail quickly when the publication lock is stale
+          ansible.builtin.fail:
+            msg: >-
+              {{ dcgm_exporter_cache_dir }}/publish.lock is at least 30 minutes old.
+              Check for an active exporter build before removing the lock;
+              see the DCGM Exporter repair steps in Monitoring.md.
+          when:
+            - dcgm_exporter_publish_lock.rc != 0
+            - dcgm_exporter_wait_for_publish | bool
+            - dcgm_exporter_waiting_lock.stat.isdir | default(false)
+            - (ansible_date_time.epoch | int - dcgm_exporter_waiting_lock.stat.mtime | int) >= 1800
+
+        - name: Wait for the lock owner to publish
+          ansible.builtin.wait_for:
+            path: "{{ dcgm_exporter_cache_dir }}/publish.lock"
+            state: absent
+            timeout: 1800
+            msg: >-
+              Timed out waiting for {{ dcgm_exporter_cache_dir }}/publish.lock.
+              Check for an active exporter build before removing a stale lock;
+              see the DCGM Exporter repair steps in Monitoring.md.
+          when:
+            - dcgm_exporter_publish_lock.rc != 0
+            - dcgm_exporter_wait_for_publish | bool
+
+    - name: Verify the shared binary before installation
+      ansible.builtin.command: "{{ dcgm_exporter_cached_binary_path }} --version"
+      register: dcgm_exporter_verified_cached_binary
+      changed_when: false
+      when: not dcgm_exporter_installed_release_matches or dcgm_exporter_install_method == 'build'
+
+    - name: Require the selected release in the shared binary
+      ansible.builtin.assert:
+        that:
+          - dcgm_exporter_verified_cached_binary.stdout is search(dcgm_exporter_version_pattern)
+      when: not dcgm_exporter_installed_release_matches or dcgm_exporter_install_method == 'build'
+
+    # Preserve the existing package until a verified replacement is ready.
+    - name: Remove an installed NVIDIA package before managing its binary
+      become: true
+      ansible.builtin.package:
+        name: datacenter-gpu-manager-exporter
+        state: absent
+      when:
+        - not dcgm_exporter_installed_release_matches or dcgm_exporter_install_method == 'build'
+        - "'datacenter-gpu-manager-exporter' in ansible_facts.packages"
+
+    - name: Copy the shared binary to this node
+      become: true
+      ansible.builtin.copy:
+        src: "{{ dcgm_exporter_cached_binary_path }}"
+        dest: "{{ dcgm_exporter_binary_path }}"
+        remote_src: true
+        mode: "0755"
+      notify: Restart dcgm exporter
+      when: not dcgm_exporter_installed_release_matches or dcgm_exporter_install_method == 'build'
+
+    - name: Verify the installed exporter version
+      ansible.builtin.command: "{{ dcgm_exporter_binary_path }} --version"
+      register: dcgm_exporter_installed_version
+      changed_when: false
+
+    - name: Require the selected release in the installed binary
+      ansible.builtin.assert:
+        that:
+          - dcgm_exporter_installed_version.stdout is search(dcgm_exporter_version_pattern)
+
+    # Keep our service and counters file for package and source binaries alike.
+    - name: Inspect existing exporter services
+      ansible.builtin.service_facts:
+
+    - name: Stop NVIDIA's exporter service when present
+      become: true
+      ansible.builtin.systemd:
+        name: nvidia-dcgm-exporter
+        state: stopped
+        enabled: false
+      when: "'nvidia-dcgm-exporter.service' in ansible_facts.services"
+
+    - name: Create systemd service for DCGM Exporter
+      become: true
+      ansible.builtin.template:
+        src: dcgm-exporter.service.j2
+        dest: "{{ dcgm_exporter_service_path }}"
+        mode: "0644"
+      notify: Restart dcgm exporter
+
+    - name: Template DCGM Exporter counter configuration
+      become: true
+      ansible.builtin.template:
+        src: dcgm-counters.csv.j2
+        dest: /etc/dcgm-counters.csv
+        mode: "0644"
+      notify: Restart dcgm exporter
+
+    - name: Enable and start DCGM Exporter service
+      become: true
+      ansible.builtin.systemd:
+        name: dcgm-exporter
+        daemon_reload: true
+        enabled: true
+        state: started

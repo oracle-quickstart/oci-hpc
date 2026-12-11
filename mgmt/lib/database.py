@@ -386,41 +386,6 @@ def node_to_dict(node, keys=None):
 
     return result
 
-def field_to_rich_renderable(val):
-    """
-    Convert db data into types "renderable" in Rich tables.
-
-    Works on a very limited set of data types and would need to be extended as
-    new types are used.
-    """
-
-    if val is None:
-        return ""
-
-    # `bool` is a subclass of `int` so this comes before the `int` check
-    if isinstance(val, bool):
-        return str(val)
-
-    if isinstance(val, (int, str)):
-        return val
-
-    # At the time of writing, this type wasn't used. Not sure why I included
-    # this. It's untested.
-    if isinstance(val, bytes):
-        return bytes.decode("utf-8")
-
-    # Unrecognized type. YOLO!
-    return val
-
-
-def node_to_list(node, columns=None):
-
-    result = []
-    values={}
-    for col in columns:
-        result.append(field_to_rich_renderable(getattr(node, col, None)))
-    return result
-
 def list_columns():
     query = get_nodes_with_latest_healthchecks()
     try:
@@ -663,19 +628,18 @@ def get_query_by_fields(query, field_dict):
         return query
 
     col_names = {c['name'] for c in query.column_descriptions}
+    invalid_fields = sorted(set(field_dict) - col_names)
+    if invalid_fields:
+        raise ValueError(f"Unknown field(s): {', '.join(invalid_fields)}")
 
     try:
         for i, (key, value) in enumerate(field_dict.items()):
             param_name = f"value_{i}"  # unique param per filter
 
             if key in ("healthcheck_recommendation", "ime_recommendation"):
-                if key not in col_names:
-                    raise ValueError(f"Field '{key}' is not available for this node query")
                 query = query.having(text(f"{key} = :{param_name}")).params(**{param_name: value})
-            elif key in col_names:
-                query = query.filter(text(f"{key} = :{param_name}")).params(**{param_name: value})
             else:
-                logger.warning(f"Invalid field name: {key}")
+                query = query.filter(text(f"{key} = :{param_name}")).params(**{param_name: value})
 
         return query
 
@@ -1013,25 +977,27 @@ def get_nodes_by_name(node_name_list):
         query.session.close()
 
 
-def get_nodes_by_any(node_any_list):
-    """Get a specific node by ID"""
-
+def get_query_by_identifiers(query, node_any_list):
+    """Refine a node query by identifiers, including SLURM-style ranges."""
     if isinstance(node_any_list, str):
         node_any_list = NodeSet(node_any_list)
 
+    label_map = {c["name"]: c["expr"] for c in query.column_descriptions if "expr" in c}
+    return query.filter(or_(
+        label_map["ip_address"].in_(node_any_list),
+        label_map["ocid"].in_(node_any_list),
+        label_map["serial"].in_(node_any_list),
+        label_map["hostname"].in_(node_any_list),
+        label_map["oci_name"].in_(node_any_list),
+        label_map["alternate_hostname"].in_(node_any_list),
+    ))
+
+
+def get_nodes_by_any(node_any_list):
+    """Get a specific node by ID"""
     query = get_nodes_with_latest_healthchecks()
     try:
-        label_map = {c["name"]: c["expr"] for c in query.column_descriptions if "expr" in c}
-        nodes = query.filter(or_(
-                label_map["ip_address"].in_(node_any_list),
-                label_map["ocid"].in_(node_any_list),
-                label_map["serial"].in_(node_any_list),
-                label_map["hostname"].in_(node_any_list),
-                label_map["oci_name"].in_(node_any_list),
-                label_map["alternate_hostname"].in_(node_any_list)
-                )
-            ).all()
-        return nodes
+        return get_query_by_identifiers(query, node_any_list).all()
     finally:
         query.session.close()
 
@@ -1880,14 +1846,11 @@ def db_create_healthcheck(node_ocid, hc_dict):
     finally:
         session.close()
 
-def get_nodes_validated():
+def get_nodes_validated(active_single_checks, active_multi_checks):
     """Return InitialValidation nodes that are safe to release.
 
-    Initial nodes are held in a Slurm reservation until health checks prove
-    they are usable. Multi-node validation is required while the reservation
-    still contains more than one node. When only one node remains, the
-    multi-node check cannot validate a pair, so recent passive and active
-    health checks are enough to release it.
+    Healthy passive checks are always required. Multi-node validation depends
+    on single-node checks and requires more than one node in the reservation.
     """
 
     current_time = current_utc_time()
@@ -1898,6 +1861,7 @@ def get_nodes_validated():
 
         validation_query = query.filter(
             label_map["role"] == "compute",
+            label_map["compute_status"] == "configured",
             _slurm_state_is_initial_validation(label_map),
         )
         nodes_in_validation_count = validation_query.count()
@@ -1905,6 +1869,11 @@ def get_nodes_validated():
 
         validated_query = validation_query.filter(
             label_map["passive_healthcheck_recommendation"] == "Healthy",
+        )
+        if not active_single_checks:
+            return validated_query.all()
+
+        validated_query = validated_query.filter(
             label_map["active_healthcheck_recommendation"] == "Healthy",
         )
 
@@ -1915,7 +1884,7 @@ def get_nodes_validated():
             )
         logger.debug(f"Count after passive and active validation: {validated_query.count()}")
 
-        if nodes_in_validation_count > 1:
+        if active_multi_checks and nodes_in_validation_count > 1:
             validated_query = validated_query.filter(
                 label_map["multi_node_healthcheck_recommendation"] == "Healthy"
             )
@@ -1927,7 +1896,9 @@ def get_nodes_validated():
                 )
             logger.debug(f"Count after multi-node validation: {validated_query.count()}")
         else:
-            logger.debug("Skipping multi-node validation requirement for single-node reservation")
+            logger.debug(
+                "Skipping multi-node validation: disabled or fewer than two nodes"
+            )
 
         return validated_query.all()
     finally:

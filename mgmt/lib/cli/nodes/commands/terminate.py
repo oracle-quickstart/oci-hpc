@@ -81,7 +81,13 @@ def nodes_to_wait_for_gmc_termination(nodes):
     hidden=True,
     help='Submit OCI termination requests without waiting for completion.'
 )
-def terminate(ctx, nodes, compute_local_block_id, force, no_wait):
+@click.option(
+    '--preserve-boot-volume',
+    is_flag=True,
+    default=False,
+    help='Preserve the boot volume when terminating each node. Always wait for pool detachment.',
+)
+def terminate(ctx, nodes, compute_local_block_id, force, no_wait, preserve_boot_volume):
     """Terminate nodes."""
     memory_clusters = memory_clusters_from_nodes(nodes)
     if compute_local_block_id and memory_clusters and not force:
@@ -107,18 +113,25 @@ def terminate(ctx, nodes, compute_local_block_id, force, no_wait):
         if is_controller_node(node):
             logger.error(f"Refusing to terminate controller node: {node.hostname}")
             continue
-        db.db_update_node(node, status="terminating", controller_status="terminating")
         nodes_to_terminate.append(node)
 
     # Submit every independent request before waiting. This avoids serial
     # 10-minute waiters and ensures the reserved GMC node is truly last.
     for node in nodes_to_terminate:
         if node.ocid not in wait_node_ocids:
-            run_terminate_no_wait(node)
+            try:
+                if run_terminate_no_wait(node, preserve_boot_volume=preserve_boot_volume):
+                    db.db_update_node(node, status="terminating", controller_status="terminating")
+            except Exception as exc:
+                raise click.ClickException(f"Failed to terminate {node.ocid}: {exc}") from exc
 
     for node in nodes_to_terminate:
         if node.ocid in wait_node_ocids:
-            run_terminate(node)
+            try:
+                if run_terminate(node, preserve_boot_volume=preserve_boot_volume):
+                    db.db_update_node(node, status="terminating", controller_status="terminating")
+            except Exception as exc:
+                raise click.ClickException(f"Failed to terminate {node.ocid}: {exc}") from exc
 
     cfg = ctx.find_object(dict) or {}
     if cfg.get("manage_hosts"):

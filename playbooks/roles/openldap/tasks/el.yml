@@ -18,24 +18,35 @@
   include_role:
     name: safe_yum
 
-- block:
-    - name: Install OpenLDAP servers (OL8)
-      ansible.builtin.yum:
-        name: "{{ ansible_facts['oci_versions'].openldap.url }}"
-        state: present
-        disable_gpg_check: true
-  when: ansible_facts['distribution_major_version'] == '8'
+- name: Cache OpenLDAP server RPM
+  ansible.builtin.include_role:
+    name: safe_cache
+  vars:
+    safe_cache_url: "{{ ansible_facts['oci_versions'].openldap.url }}"
+    safe_cache_dest: "{{ ansible_facts['oci_versions'].openldap.cache }}"
+
+- name: Import OpenLDAP server RPM signing key
+  become: true
+  ansible.builtin.rpm_key:
+    key: "{{ ansible_facts['oci_versions'].openldap.key_url }}"
+    state: present
 
 - name: Install OpenLDAP packages
+  become: true
   vars:
-    package_name: >-
-      {{
-        openldap_packages_ol8 if ansible_facts['distribution_major_version'] == '8' else
-        openldap_packages_ol9
-      }}
-    package_repo: "ol{{ ansible_facts['distribution_major_version'] }}_developer_EPEL" # noqa: var-naming[no-role-prefix]
-  include_role:
-    name: safe_yum
+    ansible_python_interpreter: /usr/bin/python3
+  ansible.builtin.dnf:
+    name: "{{ ansible_facts['oci_versions'].openldap.packages + [ansible_facts['oci_versions'].openldap.cache] }}"
+    state: present
+    # Converge different image versions to the same pinned package set.
+    allow_downgrade: true
+    disable_gpg_check: false
+    update_cache: true
+    lock_timeout: 180
+  register: openldap_package_install
+  retries: 5
+  delay: 10
+  until: openldap_package_install is not failed
 
 - name: Create sysconfig-slapd
   ansible.builtin.copy:
@@ -218,7 +229,7 @@
         mode: "0644"
       with_items:
         - { src: "config.ldif.j2", dest: "config.ldif" }
-        - { src: "{{ 'el_local_ol9.ldif.j2' if ansible_facts['distribution_major_version'] == '9' else 'el_local_ol8.ldif.j2' }}", dest: "local.ldif" }
+        - { src: "el_local_ol9.ldif.j2", dest: "local.ldif" }
 
 
 - name: Find matching files
@@ -355,18 +366,8 @@
         - replicate_config.ldif
         - replicate_database_el_mdb.ldif
 
-    - name: Check loaded OpenLDAP modules (OL8)
-      ansible.builtin.command: "ldapsearch -LLL -Y EXTERNAL -H ldapi:/// -b cn=config -s sub '(objectClass=olcModuleList)' olcModuleLoad"
-      register: openldap_module_list
-      changed_when: false
-      become: true
-      when: ansible_facts['distribution_major_version'] == "8"
-
     - name: Add syncprov module to openLDAP
       ansible.builtin.command: 'timeout 60s ldapadd -c -Y EXTERNAL -H ldapi:/// -Q -f /tmp/mod_syncprov_el.ldif'
-      when: >-
-        ansible_facts['distribution_major_version'] != "8"
-        or 'syncprov.la' not in (openldap_module_list.stdout | default(''))
       register: openldap_syncprov_add
       changed_when: "'adding new entry' in openldap_syncprov_add.stdout"
       failed_when: >-

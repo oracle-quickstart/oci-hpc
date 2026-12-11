@@ -1,5 +1,6 @@
 ---
-- block:
+- name: Configure HPC resource limits
+  block:
     - name: Install limits.conf
       ansible.builtin.template:
         src: "templates/limits.j2"

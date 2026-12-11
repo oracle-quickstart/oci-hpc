@@ -46,7 +46,13 @@ To create the initial Compute Cluster with a selected list of GPU Memory Fabrics
 mgmt clusters create --count 18 --cluster my_cluster --instancetype default --fabric ocid1.computegpumemoryfabric.oc1.....,ocid1.computegpumemoryfabric.oc1..... --targetsize 18
 ```
 
-This creates a `computecluster` with the name my_cluster as well as a `computegpumemorycluster` with a name `cluster_xxxxx`.  When a `computegpumemorycluster` is created OCI automatically spins up the number of instances given in `--count`.  Use `--targetsize` when you want OCI's memory cluster scale config to target a larger size than the initial node count. This is reflected in the `mgmt fabrics list` command output after a few minutes. The nodes and their respective informations can be seen with:
+This creates an OCI Compute Cluster named my_cluster and one GPU Memory Cluster (GMC)
+on each selected GPU Memory Fabric (GMF). OCI attempts to launch the host count
+specified by --count in each new GMC.
+
+Both manual GMC creation commands default the scaling target to 18. Use --targetsize
+to override it. After OCI launches the hosts, use mgmt nodes list to see them.
+
 ```
 mgmt nodes list
 ┏━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
@@ -59,27 +65,33 @@ mgmt nodes list
 ```
 
 > [!WARNING]
-> Use the above command `mgmt clusters create ...` **ONLY** to add the first set of instances (see below how to add `gpumemoryfabrics` to the compute cluster named `gb200` that has been created above), otherwise inter-rack communication will not work.
+> Use the above command `mgmt clusters create ...` **ONLY** to add the first set of instances (see below how to create GMCs on additional GPU Memory Fabrics in the Compute Cluster named `gb200` that has been created above), otherwise inter-rack communication will not work.
 
-To add nodes from additional `computegpumemoryfabrics` to an existing compute cluster:
+Create a GMC on each selected GMF in the existing OCI Compute Cluster.
+OCI then attempts to launch the requested number of hosts in each new GMC.
+
 ```
 mgmt clusters add memory-fabric --count 18 --cluster gb200 --instancetype default --fabric ocid1.computegpumemoryfabric.oc1.... 
 ```
-To add all unused GPU Memory Fabrics that have `AVAILABLE` hosts:
+Select all unused GPU Memory Fabrics with available hosts.
+
 ```
 mgmt clusters add memory-fabric --all --cluster gb200 --instancetype default
 ```
-To add all unused GPU Memory Fabrics that have at least 12 `AVAILABLE` hosts:
+Select all unused GPU Memory Fabrics with at least 12 available hosts.
+
 ```
 mgmt clusters add memory-fabric --all --cluster gb200 --instancetype default --minimum-gmc-size 12
 ```
-To add all unused GPU Memory Fabrics in a specific Compute Local Block, Compute Network Block, or Compute HPC Island:
+Select unused GPU Memory Fabrics in a Compute Local Block, Compute Network Block, or HPC island.
+
 ```
 mgmt clusters add memory-fabric --cluster gb200 --instancetype default --compute-local-block-id ocid1.computelocalblock.oc1.....
 mgmt clusters add memory-fabric --cluster gb200 --instancetype default --compute-network-block-id ocid1.computenetworkblock.oc1.....
 mgmt clusters add memory-fabric --cluster gb200 --instancetype default --compute-hpc-island-id ocid1.hpcisland.oc1.....
 ```
-To add a selected list of GPU Memory Fabrics:
+Select multiple GPU Memory Fabrics by OCID.
+
 ```
 mgmt clusters add memory-fabric --count 18 --cluster gb200 --instancetype default --fabric ocid1.computegpumemoryfabric.oc1....,ocid1.computegpumemoryfabric.oc1....
 ```

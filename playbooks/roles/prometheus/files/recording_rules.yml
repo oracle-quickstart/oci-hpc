@@ -2,6 +2,100 @@
 groups:
   - name: node_health
     rules:
+      # Physical GPU inventory and health use fresh, valid DCGM samples only.
+      # Exclude MIG instances, de-duplicate by UUID, and reject DCGM sentinels.
+      - record: node_gpu_expected_count
+        expr: max by (hostname, cluster_name, vendor, oci_name) (gpu_expected_count{vendor="nvidia"})
+
+      # Only successful scrapes are present; consumers use this as a set filter.
+      - record: node_dcgm_scrape_ok
+        expr: max by (hostname, cluster_name, vendor) (up{instance=~".*:9400$", vendor="nvidia"} == 1)
+
+      - record: gpu_dcgm_temperature
+        expr: |
+          max by (hostname, cluster_name, vendor, oci_name, UUID) (
+            DCGM_FI_DEV_GPU_TEMP{UUID=~"GPU-.+", GPU_I_ID=""} >= 0 < 1000
+          )
+          and on (hostname, cluster_name, vendor) node_dcgm_scrape_ok
+
+      - record: gpu_dcgm_ecc_dbe_volatile
+        expr: |
+          max by (hostname, cluster_name, vendor, oci_name, UUID) (
+            DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{UUID=~"GPU-.+", GPU_I_ID=""} >= 0 < 9e18
+          )
+          and on (hostname, cluster_name, vendor) node_dcgm_scrape_ok
+
+      - record: gpu_dcgm_remap_pending
+        expr: |
+          max by (hostname, cluster_name, vendor, oci_name, UUID) (
+            DCGM_FI_DEV_ROW_REMAP_PENDING{UUID=~"GPU-.+", GPU_I_ID=""} >= 0 < 9e18
+          )
+          and on (hostname, cluster_name, vendor) node_dcgm_scrape_ok
+
+      - record: gpu_dcgm_remap_failure
+        expr: |
+          max by (hostname, cluster_name, vendor, oci_name, UUID) (
+            DCGM_FI_DEV_ROW_REMAP_FAILURE{UUID=~"GPU-.+", GPU_I_ID=""} >= 0 < 9e18
+          )
+          and on (hostname, cluster_name, vendor) node_dcgm_scrape_ok
+
+      - record: gpu_dcgm_remap_uncorrectable
+        expr: |
+          max by (hostname, cluster_name, vendor, oci_name, UUID) (
+            DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS{UUID=~"GPU-.+", GPU_I_ID=""} >= 0 < 9e18
+          )
+          and on (hostname, cluster_name, vendor) node_dcgm_scrape_ok
+
+      - record: node_gpu_detected_count
+        expr: count by (hostname, cluster_name, vendor, oci_name) (gpu_dcgm_temperature)
+
+      - record: node_gpu_count_ok
+        expr: |
+          max by (hostname, cluster_name, vendor) (node_gpu_detected_count)
+          == bool on (hostname, cluster_name, vendor) max by (hostname, cluster_name, vendor) (node_gpu_expected_count)
+
+      # Current volatile DBEs preserve the former custom ECC failure policy.
+      # Aggregate/history and SBE rate rules remain separate signals.
+      - record: node_ecc_error_check_ok
+        expr: |
+          (max by (hostname, cluster_name, vendor) (gpu_dcgm_ecc_dbe_volatile) == bool 0)
+          and on (hostname, cluster_name, vendor) (
+            count by (hostname, cluster_name, vendor) (gpu_dcgm_ecc_dbe_volatile)
+            == on (hostname, cluster_name, vendor) max by (hostname, cluster_name, vendor) (node_gpu_expected_count)
+          )
+
+      # 1=healthy, 0=fault; missing/incomplete telemetry has no health value.
+      - record: node_gpu_row_remap_error_check
+        expr: |
+          (
+            (max by (hostname, cluster_name, vendor) (gpu_dcgm_remap_pending) == bool 0)
+            * (max by (hostname, cluster_name, vendor) (gpu_dcgm_remap_failure) == bool 0)
+            * (max by (hostname, cluster_name, vendor) (gpu_dcgm_remap_uncorrectable) <= bool 512)
+          )
+          and on (hostname, cluster_name, vendor) (
+            count by (hostname, cluster_name, vendor) (gpu_dcgm_remap_pending)
+            == on (hostname, cluster_name, vendor) max by (hostname, cluster_name, vendor) (node_gpu_expected_count)
+          )
+          and on (hostname, cluster_name, vendor) (
+            count by (hostname, cluster_name, vendor) (gpu_dcgm_remap_failure)
+            == on (hostname, cluster_name, vendor) max by (hostname, cluster_name, vendor) (node_gpu_expected_count)
+          )
+          and on (hostname, cluster_name, vendor) (
+            count by (hostname, cluster_name, vendor) (gpu_dcgm_remap_uncorrectable)
+            == on (hostname, cluster_name, vendor) max by (hostname, cluster_name, vendor) (node_gpu_expected_count)
+          )
+
+      # Missing telemetry is never silently replaced with healthy node-exporter up.
+      - record: node_nvidia_gpu_telemetry_ok
+        expr: |
+          (
+            (node_gpu_count_ok * 0 + 1)
+            and on (hostname, cluster_name, vendor) node_ecc_error_check_ok
+            and on (hostname, cluster_name, vendor) node_gpu_row_remap_error_check
+          )
+          or on (hostname, cluster_name, vendor) (max by (hostname, cluster_name, vendor) (node_gpu_expected_count) * 0)
+          or on (hostname, cluster_name, vendor) (max by (hostname, cluster_name, vendor) (up{instance=~".*:9400$", vendor="nvidia"}) * 0)
+
       # Node memory and boot volume checks
       - record: node_disk_free_ok
         expr: avg by (hostname, cluster_name, vendor) (node_filesystem_avail_bytes{mountpoint="/"}) >= bool 50 * 1024 * 1024 * 1024
@@ -150,17 +244,6 @@ groups:
         expr: min by(hostname, cluster_name, vendor) (rdma_link_noflap)
 
       #Replaced with DCGM
-      #- record: node_ecc_error_check_ok
-      #  expr: (gpu_ecc_error_check) * on (hostname, cluster_name, vendor) (gpu_ecc_error_check)
-
-      - record: node_gpu_count_ok
-        expr: (gpu_available_count == bool gpu_expected_count) * on (hostname, cluster_name, vendor) (gpu_available_count == bool gpu_expected_count)
-
-      #Replaced with DCGM
-      #- record: node_gpu_row_remap_error_check
-      #  expr: (gpu_row_remap_error_check== bool 0) * on (hostname, cluster_name, vendor) (gpu_row_remap_error_check== bool 0)
-
-      #Replaced with DCGM
       #- record: node_xid_error_check
       #  expr: (xid_error_check) * on (hostname, cluster_name, vendor) (xid_error_check)
 
@@ -306,12 +389,24 @@ groups:
               and (changes(DCGM_FI_DEV_XID_ERRORS[1h]) == 0)
 
       # DBE: any new double-bit ECC error is considered a failure
+      # Calculate each counter independently to preserve resets. The temporary
+      # label keeps VOL and AGG distinct after increase/rate drop metric names.
       - record: node_gpu_ecc_dbe_errors
-        expr: max without (__name__) (increase({__name__=~"DCGM_FI_DEV_ECC_DBE_(VOL|AGG)_TOTAL"}[5m]))
+        expr: |
+          max without (ecc_source) (
+            label_replace(increase(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m]), "ecc_source", "volatile", "", ".*")
+            or
+            label_replace(increase(DCGM_FI_DEV_ECC_DBE_AGG_TOTAL[5m]), "ecc_source", "aggregate", "", ".*")
+          )
 
       # SBE: use rate; high sustained rate is unhealthy
       - record: node_gpu_ecc_sbe_errors
-        expr: max without (__name__) (rate({__name__=~"DCGM_FI_DEV_ECC_SBE_(VOL|AGG)_TOTAL"}[1h]))
+        expr: |
+          max without (ecc_source) (
+            label_replace(rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[1h]), "ecc_source", "volatile", "", ".*")
+            or
+            label_replace(rate(DCGM_FI_DEV_ECC_SBE_AGG_TOTAL[1h]), "ecc_source", "aggregate", "", ".*")
+          )
 
       # Node-level ECC health status (worst case across all GPUs)
       - record: node_ecc_dbe_status
@@ -504,6 +599,10 @@ groups:
           )
           *
           (
+            node_ecc_error_check_ok or node_up_check
+          )
+          *
+          (
             node_ecc_sbe_ok or node_up_check
           )
           *
@@ -517,6 +616,10 @@ groups:
           *
           (
             node_row_remap_failure_ok or node_up_check
+          )
+          *
+          (
+            node_gpu_row_remap_error_check or node_up_check
           )
           *
           (
@@ -574,4 +677,11 @@ groups:
           (
             node_disk_free_ok or node_up_check
           )
-          ) and on(hostname, cluster_name, vendor) active_nodes
+          )
+          * on (hostname, cluster_name, vendor) (
+            node_nvidia_gpu_telemetry_ok
+            or on (hostname, cluster_name, vendor) (
+              node_up_check unless on (hostname, cluster_name, vendor) node_gpu_expected_count
+            )
+          )
+          and on(hostname, cluster_name, vendor) active_nodes

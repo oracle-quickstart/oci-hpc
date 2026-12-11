@@ -26,7 +26,7 @@ from datetime import datetime
 
 COMMON_CA_PATHS = [
     "/etc/ssl/certs/cluster-ca.crt",
-    "/config/key/cluster-ca.crt",
+    "/config/etc/keys/cluster-ca.crt",
     "/usr/local/share/ca-certificates/cluster-ca.crt",
     "/etc/pki/ca-trust/source/anchors/cluster-ca.crt",
 ]

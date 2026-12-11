@@ -30,3 +30,9 @@
   become: true
   ansible.builtin.systemd:
     daemon_reload: true
+
+- name: Apply OOM adjustment to running services
+  become: true
+  oom_score_adjust:
+    services: "{{ existing_services }}"
+    score: -500
