@@ -1,4 +1,9 @@
 locals {
+  ssh_authorized_keys = join("\n", compact([
+    trimspace(var.ssh_key),
+    trimspace(tls_private_key.ssh.public_key_openssh),
+  ]))
+
   existing_dynamic_group_id   = try(coalesce(var.dynamic_group_id), null)
   should_create_dynamic_group = var.create_policies && !var.use_existing_dynamic_group && local.existing_dynamic_group_id == null
   lookup_default_identity_domain = (
@@ -14,10 +19,6 @@ locals {
     local.network_compartment_id != var.targetCompartment
   )
   gpu_memory_shape = can(regex("^BM\\.GPU\\.GB\\d{3}\\S*$", var.cluster_network_shape))
-
-  // display names of instances
-  cluster_instances_ids   = var.cluster_network_shape == "BM.GPU.GB200.4" || var.cluster_network_shape == "BM.GPU.GB200-v2.4" || var.cluster_network_shape == "BM.GPU.GB200-v3.4" || var.cluster_network_shape == "BM.GPU.GB300.4" ? data.oci_core_instance.memory_cluster_network_instances.*.id : var.stand_alone ? var.rdma_enabled ? oci_core_instance.compute_cluster_instances.*.id : oci_core_instance.compute_instances.*.id : var.rdma_enabled ? data.oci_core_instance.cluster_network_instances.*.id : data.oci_core_instance.instance_pool_instances.*.id
-  cluster_instances_names = var.cluster_network_shape == "BM.GPU.GB200.4" || var.cluster_network_shape == "BM.GPU.GB200-v2.4" || var.cluster_network_shape == "BM.GPU.GB200-v3.4" || var.cluster_network_shape == "BM.GPU.GB300.4" ? data.oci_core_instance.memory_cluster_network_instances.*.display_name : var.stand_alone ? var.rdma_enabled ? oci_core_instance.compute_cluster_instances.*.display_name : oci_core_instance.compute_instances.*.display_name : var.rdma_enabled ? data.oci_core_instance.cluster_network_instances.*.display_name : data.oci_core_instance.instance_pool_instances.*.display_name
 
   imported_image_urls = distinct(compact([
     var.compute_image_source == "URI" ? var.compute_image_uri : null,
@@ -38,10 +39,6 @@ locals {
   controller_ocpus    = var.controller_shape == "VM.DenseIO.E4.Flex" ? var.controller_ocpus_denseIO_flex : (var.controller_shape == "VM.DenseIO.E5.Flex" || var.controller_shape == "VM.DenseIO.E6.Ax.Flex") ? var.controller_ocpus_denseIO_e5_e6_flex : var.controller_ocpus
   login_ocpus         = var.login_shape == "VM.DenseIO.E4.Flex" ? var.login_ocpus_denseIO_flex : (var.login_shape == "VM.DenseIO.E5.Flex" || var.login_shape == "VM.DenseIO.E6.Ax.Flex") ? var.login_ocpus_denseIO_e5_e6_flex : var.login_ocpus
   monitoring_ocpus    = var.monitoring_shape == "VM.DenseIO.E4.Flex" ? var.monitoring_ocpus_denseIO_flex : (var.monitoring_shape == "VM.DenseIO.E5.Flex" || var.monitoring_shape == "VM.DenseIO.E6.Ax.Flex") ? var.monitoring_ocpus_denseIO_e5_e6_flex : var.monitoring_ocpus
-  // ips of the instances
-  cluster_instances_ips       = var.stand_alone ? var.rdma_enabled ? oci_core_instance.compute_cluster_instances.*.private_ip : oci_core_instance.compute_instances.*.private_ip : var.rdma_enabled ? data.oci_core_instance.cluster_network_instances.*.private_ip : data.oci_core_instance.instance_pool_instances.*.private_ip
-  first_vcn_ip                = cidrhost(data.oci_core_subnet.private_subnet.cidr_block, 0)
-  cluster_instances_ips_index = [for ip in local.cluster_instances_ips : tostring((tonumber(split(".", ip)[3]) - tonumber(split(".", local.first_vcn_ip)[3])) + 256 * (tonumber(split(".", ip)[2]) - tonumber(split(".", local.first_vcn_ip)[2])) + 1)]
 
   // vcn id derived either from created vcn or existing if specified
   vcn_id = var.use_existing_vcn ? var.vcn_id : element(concat(oci_core_vcn.vcn.*.id, [""]), 0)
@@ -50,9 +47,15 @@ locals {
   //  subnet_id = var.use_existing_vcn ? var.private_subnet_id : element(concat(oci_core_subnet.private-subnet.*.id, [""]), 0)
   subnet_id = var.private_deployment ? var.use_existing_vcn ? var.private_subnet_id : element(concat(oci_core_subnet.private-subnet.*.id, [""]), 1) : var.use_existing_vcn ? var.private_subnet_id : element(concat(oci_core_subnet.private-subnet.*.id, [""]), 0)
 
-  nfs_source_IP                = var.add_nfs && var.create_fss == "new" ? (var.mount_target_count == 0 ? oci_dns_rrset.config_fss.domain : oci_dns_rrset.fss-dns-round-robin[0].domain) : var.nfs_source_IP
-  nfs_list_of_mount_target_IPs = var.add_nfs && var.create_fss == "new" ? (var.mount_target_count == 0 ? "[\"${oci_file_storage_mount_target.config_fss_mount_target.ip_address}\"]" : "[\"${join("\",\"", oci_file_storage_mount_target.FSSMountTarget.*.ip_address)}\"]") : var.nfs_source_IP
+  nfs_source_host              = var.add_nfs && var.create_fss == "new" ? (var.mount_target_count == 0 ? oci_dns_rrset.config_fss.domain : oci_dns_rrset.fss-dns-round-robin[0].domain) : var.nfs_source_host
+  nfs_list_of_mount_target_IPs = var.add_nfs && var.create_fss == "new" ? (var.mount_target_count == 0 ? "[\"${oci_file_storage_mount_target.config_fss_mount_target.ip_address}\"]" : "[\"${join("\",\"", oci_file_storage_mount_target.FSSMountTarget.*.ip_address)}\"]") : var.nfs_source_host
   config_fss_hostname          = "fss-config-${local.cluster_name}.${local.zone_name}"
+
+  reuse_home_fss   = var.shared_home == "fss" && var.home_fss_id != ""
+  create_home_fss  = var.shared_home == "fss" && var.home_fss_id == "" && var.add_nfs && var.create_fss == "new"
+  home_fss_id      = local.reuse_home_fss ? var.home_fss_id : (local.create_home_fss ? oci_file_storage_file_system.FSS_home[0].id : "")
+  home_source_host = local.reuse_home_fss ? oci_dns_rrset.config_fss.domain : local.nfs_source_host
+  home_source_path = local.reuse_home_fss || local.create_home_fss ? "/home" : "${trimsuffix(var.nfs_source_path, "/")}/home"
 
   // subnet id derived either from created subnet or existing if specified
   // controller_subnet_id = var.use_existing_vcn ? var.public_subnet_id : element(concat(oci_core_subnet.public-subnet.*.id, [""]), 0)
@@ -101,25 +104,23 @@ locals {
   platform_type = local.compute_shape == "BM.GPU4.8" ? "AMD_ROME_BM_GPU" : local.compute_shape == "BM.GPU.B4.8" || local.compute_shape == "BM.GPU.A100-v2.8" ? "AMD_MILAN_BM_GPU" : local.compute_shape == "BM.Standard.E3.128" ? "AMD_ROME_BM" : local.compute_shape == "BM.Standard.E4.128" || local.compute_shape == "BM.DenseIO.E4.128" ? "AMD_MILAN_BM" : "GENERIC_BM"
 
   // variables to create functions and events
-  ocir_namespace   = lookup(data.oci_objectstorage_namespace.namespace, "namespace")
-  compartment_name = lookup(data.oci_identity_compartment.compartment, "name")
-  region_key       = [for d in flatten(data.oci_identity_regions.regions.regions) : lower(d.key) if d.name == var.region][0]
-  auth_token       = (var.use_OCI_generated_container && !var.is_gov_cloud) ? "" : var.use_existing_auth_token ? var.auth_token : sensitive(oci_identity_auth_token.auth_token[0].token)
-  registry_id      = (var.use_OCI_generated_container && !var.is_gov_cloud) ? "" : var.use_existing_registry ? var.registry_id : oci_artifacts_container_repository.container_repository[0].id
-  ocir_login_user = var.login_to_ocir_using_default_domain ? (
-    # Default domain: namespace/username  (no domain prefix needed)
-    "${local.ocir_namespace}/${data.oci_identity_user.ocir_login_user_default_domain[0].name}"
-    ) : (
-    # Non-default domain: namespace/domain-display-name/username
-    "${local.ocir_namespace}/${data.oci_identity_domain.ocir_login_custom_domain[0].display_name}/${data.oci_identity_domains_user.ocir_login_user_custom_domain[0].user_name}"
-  )
+  ocir_namespace      = lookup(data.oci_objectstorage_namespace.namespace, "namespace")
+  compartment_name    = lookup(data.oci_identity_compartment.compartment, "name")
+  region_key          = [for d in flatten(data.oci_identity_regions.regions.regions) : lower(d.key) if d.name == var.region][0]
   topic_id            = var.alerting ? oci_ons_notification_topic.grafana_alerts[0].id : ""
   metrics_stream_ocid = var.ingest_oci_metrics ? oci_streaming_stream.telegraf_stream[0].id : ""
   # Gov Regions
-  gov_cloud_regions = toset(["us-langley-1", "us-luke-1"])
-  #is_gov_cloud = contains(local.gov_cloud_regions, var.region) || can(regex("-gov-", var.region))
-  ocir_host  = var.is_gov_cloud ? "ocir.${var.region}.oci.oraclegovcloud.com" : "${local.region_key}.ocir.io"
-  ocir_image = (var.is_gov_cloud || !var.use_OCI_generated_container) ? "${local.ocir_host}/${local.ocir_namespace}/${data.oci_artifacts_container_repository.container_repo[0].display_name}:${var.container_version}" : "${local.ocir_host}/${var.OCI_generated_container_namespace}/${var.OCI_generated_container_name}:${var.container_version}"
+  function_src                   = abspath("${path.module}/function")
+  build_dir                      = abspath("${path.module}/build")
+  function_requirements_sha      = filesha256("${local.function_src}/requirements.txt")
+  function_code_sha              = filesha256("${local.function_src}/function/func.py")
+  function_archive_source_object = "functions/write-node/archives/function-${lower(var.function_archive_sha256)}.zip"
+  function_archive_object = var.download_function_archive ? (
+    "${local.cluster_name}-fn_build-${substr(lower(var.function_archive_sha256), 0, 16)}.zip"
+    ) : (
+    "${local.cluster_name}-fn_build-${substr(local.function_requirements_sha, 0, 12)}-${substr(local.function_code_sha, 0, 12)}.zip"
+  )
+
   # Pick the right IP based on flags
 
   lustre_IP                          = var.add_lfs && var.create_lfs == "new" ? oci_lustre_file_storage_lustre_file_system.lustre_file_system[0].management_service_address : var.lfs_source_IP
@@ -139,13 +140,6 @@ locals {
     slurm_monitoring_grafana_db_password: !unsafe ${jsonencode(random_password.slurm_monitoring_grafana_db_pwd.result)}
   EOT
   detected_arch                      = data.external.architecture.result["arch"]
-  function_shape = var.is_gov_cloud ? "GENERIC_X86" : (
-    var.use_OCI_generated_container ? "GENERIC_X86_ARM" : (
-      local.detected_arch == "aarch64" ? "GENERIC_ARM" :
-      # otherwise
-      "GENERIC_X86"
-    )
-  )
-  bucket_access_key = var.create_bucket ? oci_identity_customer_secret_key.customer_secret_key[0].id : ""
-  bucket_secret_key = var.create_bucket ? oci_identity_customer_secret_key.customer_secret_key[0].key : ""
+  bucket_access_key                  = var.create_bucket ? oci_identity_customer_secret_key.customer_secret_key[0].id : ""
+  bucket_secret_key                  = var.create_bucket ? oci_identity_customer_secret_key.customer_secret_key[0].key : ""
 }

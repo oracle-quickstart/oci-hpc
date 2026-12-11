@@ -84,6 +84,8 @@
     - nccl-inspector-jsonl.jsonnet
     - nccl-inspector-otel.jsonnet
     - node-by-health-matrix.jsonnet
+    - node-lifecycle.jsonnet
+    - node-lifecycle.sql
     - oci-block-variables.libsonnet
     - oci-block.jsonnet
     - oci-drg-variables.libsonnet
@@ -92,6 +94,7 @@
     - oci-fastconnect.jsonnet
     - oci-fss-variables.libsonnet
     - oci-fss.jsonnet
+    - oci-host-inventory.jsonnet
     - oci-igw-variables.libsonnet
     - oci-igw.jsonnet
     - oci-lustre-variables.libsonnet
@@ -197,10 +200,12 @@
     - health-by-node-matrix.json
     - multi-node.json
     - node-by-health-matrix.json
+    - node-lifecycle.json
     - oci-block.json
     - oci-drg.json
     - oci-fastconnect.json
     - oci-fss.json
+    - oci-host-inventory.json
     - oci-igw.json
     - oci-lustre.json
     - oci-natgw.json
@@ -242,6 +247,7 @@
     - health-by-node-agg-counts.json
     - health-by-node-matrix.json
     - node-by-health-matrix.json
+    - node-lifecycle.json
     - amd-gpu-health.json
     - amd-gpu-metrics-single.json
     - amd-gpu-throttling.json
@@ -258,6 +264,7 @@
     - oci-sgw.json
     - oci-drg.json
     - oci-fss.json
+    - oci-host-inventory.json
     - oci-lustre.json
     - oci-fastconnect.json
     - oci-objectstorage.json

@@ -1,9 +1,9 @@
 [controller]
-${controller_name} ansible_host=${controller_ip} ansible_user=${cluster_admin_user} role=controller ansible_python_interpreter=/config/venv/##VENV_OS_ARCH##/oci/bin/python3
+${controller_name} ansible_host=${controller_ip} ansible_user=${cluster_admin_user} role=controller ansible_python_interpreter=/opt/oci-hpc/venv/bin/python3
 [slurm_backup]
-%{ if backup_name !="" }${backup_name} ansible_host=${backup_ip} ansible_user=${cluster_admin_user} role=controller ansible_python_interpreter=/config/venv/##VENV_OS_ARCH##/oci/bin/python3%{ endif }
+%{ if backup_name !="" }${backup_name} ansible_host=${backup_ip} ansible_user=${cluster_admin_user} role=controller ansible_python_interpreter=/opt/oci-hpc/venv/bin/python3%{ endif }
 [monitoring]
-%{ if monitoring_name !="" }${monitoring_name} ansible_host=${monitoring_ip} ansible_user=${cluster_admin_user} role=monitoring ansible_interpreter_python_fallback=/config/venv/##VENV_OS_ARCH##/oci/bin/python3,/usr/bin/python3,python3 %{ endif }
+%{ if monitoring_name !="" }${monitoring_name} ansible_host=${monitoring_ip} ansible_user=${cluster_admin_user} role=monitoring ansible_python_interpreter=/opt/oci-hpc/venv/bin/python3 %{ endif }
 
 [compute_to_add]
 [compute_configured]
@@ -29,6 +29,8 @@ vcn_cidr=${vcn_cidr}
 nvme_path=/mnt/localdisk/
 create_fss=${create_fss}
 shared_home=${shared_home}
+home_source_host=${home_source_host}
+home_source_path=${home_source_path}
 slurm_nfs_path=${slurm_nfs_path}
 rdma_enabled=${rdma_enabled}
 slurm=${slurm}
@@ -37,7 +39,7 @@ cluster_name=${cluster_name}
 shape=${shape}
 add_nfs=${add_nfs}
 nfs_target_path=${nfs_target_path}
-nfs_source_IP=${nfs_source_IP}
+nfs_source_host=${nfs_source_host}
 nfs_source_path=${nfs_source_path}
 nfs_options=${nfs_options}
 config_fss_hostname=${config_fss_hostname}

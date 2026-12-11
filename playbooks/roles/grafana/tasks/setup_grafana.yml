@@ -104,6 +104,32 @@
   ignore_errors: true
   register: output
 
+- name: Read the lifecycle datasource password from the controller
+  ansible.builtin.slurp:
+    src: /etc/opt/oci-hpc/passwords/mysql/node-lifecycle.txt
+  delegate_to: "{{ controller_hostname }}"
+  become: true
+  register: grafana_lifecycle_password
+  no_log: true
+
+- name: Create controller ClusterDB datasource in Grafana
+  grafana_datasource:
+    name: ClusterDB
+    uid: clusterdb
+    grafana_url: "{{ grafana_api_url }}"
+    grafana_api_key: "{{ grafana_api_token }}"
+    ds_type: mysql
+    ds_url: "{{ hostvars[controller_hostname].ansible_host }}:3306"
+    database: clusterDB
+    user: node_lifecycle_grafana
+    additional_json_data:
+      timezone: '+00:00'
+      maxOpenConns: 5
+      maxIdleConns: 2
+    additional_secure_json_data:
+      password: "{{ grafana_lifecycle_password.content | b64decode | trim }}"
+  no_log: true
+
 - name: Create Slurm MySQL datasource in Grafana
   grafana_datasource:
     name: "Slurm MySQL"
@@ -189,8 +215,7 @@
 
 - name: Get VNIC details from OCI API
   become: true
-  oracle.oci.oci_network_vnic_facts:
-    auth_type: "instance_principal"
+  oci_vnic_address_facts:
     vnic_id: "{{ instance_vnics.json[0].vnicId }}"
   register: vnic_details
   delegate_to: localhost

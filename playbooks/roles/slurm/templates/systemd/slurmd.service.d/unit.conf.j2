@@ -2,6 +2,18 @@
 [Unit]
 Requires=munge.service
 After=munge.service network-online.target remote-fs.target sssd.service
+{% if protected_shared_home | default(false) | bool %}
+Requires=home.mount
+After=home.mount
+{% endif %}
+{% if mdadm_vol | default(false) | bool %}
+Requires={{ slurmd_scratch_mount.stdout }}
+After={{ slurmd_scratch_mount.stdout }}
+{% endif %}
+{% for mount_unit in slurm_nfs_mount_units %}
+Wants={{ mount_unit }}
+After={{ mount_unit }}
+{% endfor %}
 
 [Service]
 Restart=always
@@ -83,6 +95,9 @@ ExecStart=
 {% set _ = slurmd_conf.append(gres) %}
 {% endif %}
 {% set _ = slurmd_conf.append('Feature=' ~ instance_type ~ ',CN__' ~ cluster_name) %}
+{% if (permanent | bool) and ('GPU' in shape) and (rdma_enabled | bool) and (active_healthchecks | bool) and (initial_validation_registration | default(true) | bool) %}
+{% set _ = slurmd_conf.append('State=DRAIN Reason=InitialValidationPending') %}
+{% endif %}
 {% if slurm_node_topology is defined and slurm_node_topology | trim %}
 {% set _ = slurmd_conf.append('Topology=' ~ slurm_node_topology) %}
 {% endif %}

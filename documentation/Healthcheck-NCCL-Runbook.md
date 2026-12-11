@@ -76,7 +76,7 @@ Expected:
 - Target nodes appear in `compute` and `default-healthcheck`
 - Reservation exists if the nodes are still under initial validation
 ###  3️⃣ Run passive HC on target nodes
-Passive HC runs the host setup validation path through `check_gpu_setup.py`. It is the passive healthcheck used by `mgmt` and it does not run as a Slurm batch job. It runs directly on the target nodes.
+Passive HC runs the host setup validation path through `check_gpu_setup`. It is the passive healthcheck used by `mgmt` and it does not run as a Slurm batch job. It runs directly on the target nodes.
 
 Run passive HC on all compute nodes:
 ```bash

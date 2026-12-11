@@ -1,11 +1,21 @@
 ---
+- name: Check AMD Container Toolkit platform support
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution_version'] in ['22.04', '24.04', '26.04']
+      - ansible_facts['architecture'] == 'x86_64'
+    fail_msg: >-
+      AMD Container Toolkit is unsupported on Ubuntu {{ ansible_facts['distribution_version'] }} {{ ansible_facts['architecture'] }}.
+      AMD supports Ubuntu 22.04 (jammy), 24.04 (noble), and 26.04 (resolute),
+      and the configured repository provides only amd64 packages.
+
 - name: Add AMD Container Toolkit repository
   become: true
   ansible.builtin.deb822_repository:
     name: amd-container-toolkit
     types: deb
     uris: "{{ ansible_facts['oci_versions'].amd_container.repo }}"
-    suites: jammy
+    suites: "{{ {'22.04': 'jammy', '24.04': 'noble', '26.04': 'resolute'}[ansible_facts['distribution_version']] }}"
     components: main
     architectures: amd64
     signed_by: "{{ ansible_facts['oci_versions'].amd_container.key_url }}"

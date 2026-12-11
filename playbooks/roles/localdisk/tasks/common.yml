@@ -91,10 +91,12 @@
       register: "array_assemble"
       when: array_check_all.rc == 0
 
-    # Creating RAID array
+    # New RAID10 arrays are formatted as XFS below; skip the lengthy initial mirror sync.
     - name: Creating Array
-      ansible.builtin.shell: "yes | mdadm --create /dev/md0 {% if redundancy | bool %}--level=10{% else %}--level=0{% endif %} --raid-devices={{ nvmes | count }} {{
-        nvme_devices | join(' ') }}"
+      ansible.builtin.shell: >-
+        yes | mdadm --create /dev/md0
+        {% if redundancy | bool %}--level=10 --assume-clean{% else %}--level=0{% endif %}
+        --raid-devices={{ nvmes | count }} {{ nvme_devices | join(' ') }}
       register: "array_created"
       when: array_check.rc != 0 and array_check_all.rc != 0
 
@@ -117,6 +119,9 @@
         fstype: xfs
         opts: defaults,nofail,noatime,discard
         state: mounted
+
+    - name: Configure RAID soft reboot handling
+      ansible.builtin.include_tasks: power_key.yml
 
     - name: "Set Permissions On {{ nvme_path_edited }}"
       become: true
@@ -160,9 +165,3 @@
         state: "present"
       with_items: "{{ array_details.stdout_lines }}"
       when: array_created.changed or array_assemble.changed or ( mdadm_conf.stat.size == 0 )
-
-    - name: Rebuild initramfs if OS is Ubuntu and mdadm_conf file was updated by the role
-      ansible.builtin.command: update-initramfs -k all -u
-      when:
-        - ansible_facts['distribution'] == "Ubuntu"
-        - array_created.changed or array_assemble.changed or ( mdadm_conf.stat.size == 0 )

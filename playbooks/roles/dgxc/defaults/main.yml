@@ -6,7 +6,13 @@ dgxc_root_path: "{{ thirdparty_root_path }}/dgxc-benchmarking"
 dgxc_repo_path: "{{ dgxc_root_path }}/repo"
 dgxc_install_path: "{{ dgxc_root_path }}/install"
 dgxc_image_path: "{{ dgxc_root_path }}/images"
-dgxc_venv_root_path: "{{ venv_path | dirname }}"
+# DGXC is installed once for all nodes; keep its environment on shared storage.
+dgxc_venv_root_path: >-
+  {{
+    '/config/venv/' ~
+    ('Ol' if ansible_facts['distribution'] == 'OracleLinux' else ansible_facts['distribution']) ~ '_' ~
+    ansible_facts['distribution_version'] ~ '_' ~ ansible_facts['architecture']
+  }}
 dgxc_venv_path: "{{ dgxc_venv_root_path }}/dgxc"
 
 dgxc_install_shared_components: true

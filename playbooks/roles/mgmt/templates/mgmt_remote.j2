@@ -13,7 +13,7 @@ for var_name in COLUMNS _MGMT_COMPLETE COMP_WORDS COMP_CWORD COMP_POINT COMP_TYP
   fi
 done
 
-remote_cmd=(env "${forwarded_env[@]}" bash -lc 'source "/config/bin/setup_environment.sh" && exec "${VENV_PATH}/bin/python3" "/config/mgmt/manage.py" "$@"' bash "$@")
+remote_cmd=(env "${forwarded_env[@]}" bash -lc 'exec "{{ mgmt_path }}" "$@"' bash "$@")
 printf -v remote_cmd_escaped '%q ' "${remote_cmd[@]}"
 
 exec ssh {{controller_hostname}} "${remote_cmd_escaped% }"

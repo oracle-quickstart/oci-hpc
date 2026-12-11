@@ -415,7 +415,7 @@ sudo grep -n '^PartitionName=<partition>' /etc/slurm/slurm.conf
 
 `update-slurm` updates the managed node, node-set, and partition entries and runs `scontrol reconfigure`. Drain nodes before removing them. If a persistent custom partition is not required, use the reservation approach in section 3.7 instead.
 
-**Public cross-reference:** [managed partition update and verification](https://github.com/oracle-quickstart/oci-hpc/blob/master/documentation/Slurm-Partition-Runbook.md#step-4-reconcile-slurm-configuration).
+**Public cross-reference:** [managed partition update and verification](Slurm-Partition-Runbook.md#step-4-reconcile-slurm-configuration).
 
 ### 3.7 ![Verify version][verify-version-badge] Static custom partitions block resize removal
 
@@ -757,11 +757,11 @@ sbatch -N 1 -w <node-name> /opt/oci-hpc/healthchecks/active_HC.sbatch
 
 **Fix**
 
-If the active health check fails, repair that reported GPU, RDMA, or host issue and rerun it. A very large `/var/log/syslog` can also make health checks hang or take unusually long; correct the underlying log-growth issue through the approved operating-system logging process. If passive checks pass but no active or multi-node check is ever submitted, collect the command output, `squeue`, and the controller logs from section 10. Do not patch `/config/mgmt/lib/database.py` directly on a customer cluster; treat that as a stack defect to fix through the supported release or a reviewed patch.
+If the active health check fails, repair that reported GPU, RDMA, or host issue and rerun it. A very large `/var/log/syslog` can also make health checks hang or take unusually long; correct the underlying log-growth issue through the approved operating-system logging process. If passive checks pass but no active or multi-node check is ever submitted, collect the command output, `squeue`, and the controller logs from section 10. Do not patch `/config/src/mgmt/lib/database.py` directly on a customer cluster; treat that as a stack defect to fix through the supported release or a reviewed patch.
 
 Do not remove `InitialValidation` merely to make capacity available. In the documented 3.x workflow, a node that completes active checks but cannot complete multi-node checks should leave the reservation automatically after the configured timeout. If it does not, escalate with the evidence.
 
-**Public cross-reference:** [active health checks and `InitialValidation`](https://github.com/oracle-quickstart/oci-hpc/blob/master/documentation/Troubleshooting.md#slurm-reservation) and the [`mgmt nodes healthchecks` options](https://github.com/oracle-quickstart/oci-hpc/blob/master/documentation/mgmt-cli.md#nodes-healthchecks).
+**Public cross-reference:** [active health checks and `InitialValidation`](Troubleshooting.md#slurm-reservation) and the [`mgmt nodes healthchecks` options](mgmt-cli.md#nodes-healthchecks).
 
 ## 7. sinfo hangs, slurmctld fails, or controller memory is high
 
@@ -890,7 +890,7 @@ The backup controller log should show that it is acting as primary. If `slurmdbd
 
 Restore the failed `slurmctld` or `slurmdbd` service using the approved HA recovery procedure for the deployed stack version. Do not stop a healthy controller, `slurmdbd`, or database merely to test failover during an incident.
 
-**Public cross-reference:** [backup-controller service layout](https://github.com/oracle-quickstart/oci-hpc/blob/master/documentation/Setup.md#create-a-slurm-backup-controller).
+**Public cross-reference:** [backup-controller service layout](Setup.md#create-a-slurm-backup-controller).
 
 ## 8. slurmd fails to start or cannot fetch configuration
 

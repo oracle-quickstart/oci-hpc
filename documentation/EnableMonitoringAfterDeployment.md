@@ -403,8 +403,7 @@ cat > /tmp/enable_monitoring.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-source /etc/os-release
-VENV="/config/venv/${ID^}_${VERSION_ID}_$(uname -m)/oci"
+VENV="/opt/oci-hpc/venv"
 BASE_INVENTORY="/config/playbooks/inventory"
 
 CLUSTER=$(awk -F= '/^cluster_name=/{print $2; exit}' "$BASE_INVENTORY")
@@ -440,7 +439,7 @@ run_monitoring_playbook() {
   ANSIBLE_ROLES_PATH=/config/playbooks/roles \
   ANSIBLE_HOST_KEY_CHECKING=False \
   "$VENV/bin/ansible-playbook" \
-    --private-key ~/.ssh/cluster.key \
+    --private-key /config/etc/keys/cluster.key \
     -i "$CLUSTER_INVENTORY" \
     /tmp/enable_monitoring.yml
 }
@@ -533,7 +532,7 @@ values only; it does not uninstall monitoring services.
 | Symptom | Check |
 | --- | --- |
 | Playbook cannot find roles | Confirm `ANSIBLE_ROLES_PATH=/config/playbooks/roles` is set by the wrapper. |
-| Playbook cannot SSH | Confirm `~/.ssh/cluster.key` exists for the controller user and the inventory has the controller host. |
+| Playbook cannot SSH | Confirm `/config/etc/keys/cluster.key` exists for the controller user and the inventory has the controller host. |
 | No compute targets | Confirm the compute reconfigure command completed, then rerun `/tmp/enable_monitoring.sh` or the focused playbook. |
 | Grafana inactive | Check `sudo journalctl -u grafana-server -n 100 --no-pager`. |
 | Prometheus inactive | Check `sudo journalctl -u prometheus -n 100 --no-pager`. |
@@ -564,7 +563,7 @@ Leave `monitoring_hostname` empty until step 6.
 Get the cluster SSH key and the `/config` FSS mount-target IP:
 
 ```bash
-cat /config/key/public
+cat /config/etc/keys/public
 findmnt -n -o OPTIONS /config | tr ',' '\n' | grep -E '^(addr|mountaddr)='
 ```
 
@@ -585,7 +584,7 @@ Use this IP for the `/config` mount.
    private deployment. The selected subnet must reach the controller and FSS
    mount target.
 6. Under **Add SSH keys**, select **Paste public keys**. Paste the user's SSH
-   public key and the exact output of `cat /config/key/public`, with each key
+   public key and the exact output of `cat /config/etc/keys/public`, with each key
    on its own line. The user's key allows direct access to the monitoring VM
    when network connectivity permits; the cluster key allows the controller to
    connect during configuration.
@@ -606,12 +605,12 @@ export MONITORING_USER=<cluster_admin_user>
 export MONITORING_HOST=<monitoring_hostname>
 export MONITORING_IP=<monitoring_private_ip>
 
-ssh -i ~/.ssh/cluster.key "${MONITORING_USER}@${MONITORING_IP}" 'hostname; whoami'
+ssh -i /config/etc/keys/cluster.key "${MONITORING_USER}@${MONITORING_IP}" 'hostname; whoami'
 ```
 
 > **Expected result:** The command prints the monitoring hostname and login
 > user. If it returns `Permission denied (publickey)`, recreate or update the
-> VM with the public key from `/config/key/public`.
+> VM with the public key from `/config/etc/keys/public`.
 
 ### Switch Between the Controller and Monitoring VM
 
@@ -619,7 +618,7 @@ Each remaining step states where to run its commands. To connect to the
 monitoring VM from the controller, run:
 
 ```bash
-ssh -i ~/.ssh/cluster.key "${MONITORING_USER}@${MONITORING_IP}"
+ssh -i /config/etc/keys/cluster.key "${MONITORING_USER}@${MONITORING_IP}"
 ```
 
 Run `exit` on the monitoring VM to return to the controller.
@@ -698,19 +697,14 @@ The resulting monitoring-group entry and `[all:vars]` values must be:
 
 ```ini
 [monitoring]
-<monitoring_hostname> ansible_host=<monitoring_private_ip> ansible_user=<cluster_admin_user> role=monitoring ansible_interpreter_python_fallback=/config/venv/Ubuntu_22.04_x86_64/oci/bin/python3,/usr/bin/python3,python3
+<monitoring_hostname> ansible_host=<monitoring_private_ip> ansible_user=<cluster_admin_user> role=monitoring ansible_python_interpreter=/opt/oci-hpc/venv/bin/python3
 
 [all:vars]
 cluster_monitoring=true
 monitoring_hostname=<monitoring_hostname>
 ```
 
-For Oracle Linux monitoring nodes, adjust the interpreter fallback to the
-matching virtual environment path, for example:
-
-```ini
-ansible_interpreter_python_fallback=/config/venv/Ol_9.5_x86_64/oci/bin/python3,/usr/bin/python3,python3
-```
+The same interpreter path applies to Ubuntu and Oracle Linux monitoring nodes.
 
 Make the same monitoring-group and `[all:vars]` edits in
 `/config/playbooks/inventory_${CLUSTER}`. Do not copy the base inventory over

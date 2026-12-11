@@ -60,7 +60,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         DATE(COALESCE(end_time, start_time, submit_time, updated_at)) as "Date",
         COUNT(*) as "Jobs Submitted",
         SUM(CASE WHEN state = 'COMPLETED' THEN 1 ELSE 0 END) as "Completed",
-        SUM(CASE WHEN state IN ('FAILED', 'TIMEOUT', 'NODE_FAIL', 'OUT_OF_MEMORY') THEN 1 ELSE 0 END) as "Failed",
+        SUM(CASE WHEN state IN ('FAILED', 'TIMEOUT', 'NODE_FAIL', 'OUT_OF_MEMORY', 'PREEMPTED') THEN 1 ELSE 0 END) as "Failed",
         ROUND(100.0 * SUM(CASE WHEN state = 'COMPLETED' THEN 1 ELSE 0 END) / COUNT(*), 1) as "Success %",
         ROUND(SUM(elapsed_seconds * num_gpus) / 3600.0, 1) as "GPU Hours",
         ROUND(AVG(avg_gpu_util), 1) as "Avg GPU %",
@@ -74,7 +74,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         COUNT(DISTINCT `user`) as "Active Users",
         COUNT(DISTINCT account_l1) as "Active Accounts"
       FROM jobs
-      WHERE UNIX_TIMESTAMP(COALESCE(end_time, start_time, submit_time, updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(report_time)
       GROUP BY DATE(COALESCE(end_time, start_time, submit_time, updated_at))
       ORDER BY DATE(COALESCE(end_time, start_time, submit_time, updated_at)) DESC
     |||,
@@ -92,7 +92,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         'Cluster' as metric,
         ROUND(AVG(avg_gpu_util), 1) as value
       FROM jobs
-      WHERE UNIX_TIMESTAMP(COALESCE(end_time, start_time, submit_time, updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(report_time)
         AND avg_gpu_util IS NOT NULL
       GROUP BY CAST(DATE(COALESCE(end_time, start_time, submit_time, updated_at)) AS DATETIME)
       ORDER BY time
@@ -111,7 +111,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
           1
         ) as value
       FROM jobs
-      WHERE UNIX_TIMESTAMP(COALESCE(end_time, start_time, submit_time, updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(report_time)
         AND avg_cpu_util IS NOT NULL
       GROUP BY CAST(DATE(COALESCE(end_time, start_time, submit_time, updated_at)) AS DATETIME)
       ORDER BY time
@@ -130,7 +130,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         account_l1 as "Account",
         COUNT(*) as "Total Jobs",
         SUM(CASE WHEN state = 'COMPLETED' THEN 1 ELSE 0 END) as "Completed",
-        SUM(CASE WHEN state IN ('FAILED', 'TIMEOUT', 'NODE_FAIL') THEN 1 ELSE 0 END) as "Failed",
+        SUM(CASE WHEN state IN ('FAILED', 'TIMEOUT', 'NODE_FAIL', 'PREEMPTED') THEN 1 ELSE 0 END) as "Failed",
         ROUND(100.0 * SUM(CASE WHEN state = 'COMPLETED' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) as "Success %",
         ROUND(SUM(elapsed_seconds * num_gpus) / 3600.0, 1) as "GPU Hours",
         ROUND(AVG(avg_gpu_util), 1) as "Avg GPU %",
@@ -143,7 +143,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         ROUND(AVG(elapsed_seconds / 60.0), 1) as "Avg Runtime (min)",
         COUNT(DISTINCT `user`) as "Users"
       FROM jobs
-      WHERE UNIX_TIMESTAMP(COALESCE(end_time, start_time, submit_time, updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(report_time)
         AND account_l1 IS NOT NULL
         AND account_l1 != ''
       GROUP BY account_l1
@@ -166,7 +166,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         j.account_l1 as metric,
         ROUND(AVG(j.avg_gpu_util), 1) as value
       FROM jobs j
-      WHERE UNIX_TIMESTAMP(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(j.report_time)
         AND j.avg_gpu_util IS NOT NULL
         AND j.account_l1 IS NOT NULL
       GROUP BY CAST(DATE(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) AS DATETIME), j.account_l1
@@ -186,7 +186,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
           1
         ) as value
       FROM jobs j
-      WHERE UNIX_TIMESTAMP(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(j.report_time)
         AND j.avg_cpu_util IS NOT NULL
         AND j.account_l1 IS NOT NULL
       GROUP BY CAST(DATE(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) AS DATETIME), j.account_l1
@@ -207,7 +207,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         account_l1 as "Account",
         COUNT(*) as "Jobs",
         SUM(CASE WHEN state = 'COMPLETED' THEN 1 ELSE 0 END) as "Completed",
-        SUM(CASE WHEN state IN ('FAILED', 'TIMEOUT') THEN 1 ELSE 0 END) as "Failed",
+        SUM(CASE WHEN state IN ('FAILED', 'TIMEOUT', 'NODE_FAIL', 'PREEMPTED') THEN 1 ELSE 0 END) as "Failed",
         ROUND(100.0 * SUM(CASE WHEN state = 'COMPLETED' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) as "Success %",
         ROUND(SUM(elapsed_seconds * num_gpus) / 3600.0, 1) as "GPU Hours",
         ROUND(AVG(avg_gpu_util), 1) as "Avg GPU %",
@@ -219,7 +219,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         ) as "Avg CPU %",
         ROUND(AVG(elapsed_seconds / 60.0), 1) as "Avg Runtime (min)"
       FROM jobs
-      WHERE UNIX_TIMESTAMP(COALESCE(end_time, start_time, submit_time, updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(report_time)
         AND `user` IS NOT NULL
       GROUP BY `user`, account_l1
       ORDER BY SUM(elapsed_seconds * num_gpus) DESC
@@ -243,7 +243,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
         j.`user` as metric,
         ROUND(AVG(j.avg_gpu_util), 1) as value
       FROM jobs j
-      WHERE UNIX_TIMESTAMP(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(j.report_time)
         AND j.avg_gpu_util IS NOT NULL
         AND j.`user` IS NOT NULL
       GROUP BY CAST(DATE(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) AS DATETIME), j.`user`
@@ -263,7 +263,7 @@ g.dashboard.new('Slurm Reporting Dashboard')
           1
         ) as value
       FROM jobs j
-      WHERE UNIX_TIMESTAMP(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) BETWEEN $__unixEpochFrom() AND $__unixEpochTo()
+      WHERE $__timeFilter(j.report_time)
         AND j.avg_cpu_util IS NOT NULL
         AND j.`user` IS NOT NULL
       GROUP BY CAST(DATE(COALESCE(j.end_time, j.start_time, j.submit_time, j.updated_at)) AS DATETIME), j.`user`

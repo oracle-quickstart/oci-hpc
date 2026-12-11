@@ -2,7 +2,6 @@
 set -Eeuo pipefail
 
 # --- Bootstrap virtualenv ---
-source "${UV_INSTALL_DIR}/env"
 source "${VENV_PATH}/bin/activate"
 
 # --- Argument validation ---

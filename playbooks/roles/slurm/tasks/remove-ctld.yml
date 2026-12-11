@@ -22,8 +22,7 @@
 - name: Remove GB hostname DNS entries
   ansible.builtin.command:
     argv:
-      - "{{ venv_path }}/bin/python3"
-      - /config/mgmt/manage.py
+      - "{{ mgmt_path }}"
       - nodes
       - delete-dns-entry
       - --hostname

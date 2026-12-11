@@ -256,12 +256,12 @@ def test_expander_renders_repository_and_slurm_cache(expander, tmp_path):
     [
         ("Ubuntu", "22.04", "ubuntu"),
         ("Ubuntu", "24.04", "ubuntu"),
-        ("Oracle", "8.10", "oraclelinux"),
+        ("Ubuntu", "26.04", "ubuntu"),
         ("Oracle", "9.6", "oraclelinux"),
     ],
 )
 def test_slurm_manifest_urls_and_caches(monkeypatch, tmp_path, architecture, distribution, os_version, os_key):
-    slurm_version = "26.05.0-1.oci"
+    slurm_version = "26.11.0-1.oci"
     monkeypatch.setattr(facts, "CACHE_PATH", tmp_path)
     monkeypatch.setattr(facts, "detect_architecture", lambda: architecture)
     monkeypatch.setattr(facts, "get_inventory_variable", lambda _: slurm_version)
@@ -305,7 +305,6 @@ def test_slurm_manifest_urls_and_caches(monkeypatch, tmp_path, architecture, dis
             caches.add(target["cache"])
 
     assert set(manifest["slurm"]) == {package.replace("-", "_") for package in packages}
-    assert ("openldap" in manifest) == (distribution == "Oracle" and os_version.startswith("8."))
     assert ("amd_container" in manifest) == (distribution == "Ubuntu")
     pending = [manifest]
     while pending:
@@ -314,29 +313,34 @@ def test_slurm_manifest_urls_and_caches(monkeypatch, tmp_path, architecture, dis
         pending.extend(child for child in node.values() if isinstance(child, dict))
 
 
+@pytest.mark.parametrize("architecture", facts.SUPPORTED_ARCHITECTURES)
 @pytest.mark.parametrize(
     ("distribution", "os_version", "selectors", "expected"),
     [
         ("Ubuntu", "22.04", ("default", "oraclelinux", "ubuntu"), "ubuntu"),
         ("Ubuntu", "22.04", ("default", "ubuntu", "ubuntu24", "ubuntu22"), "ubuntu22"),
         ("Ubuntu", "24.04", ("default", "ubuntu", "ubuntu22", "ubuntu24"), "ubuntu24"),
+        ("Ubuntu", "26.04", ("default", "ubuntu", "ubuntu22", "ubuntu24", "ubuntu26"), "ubuntu26"),
+        ("Ubuntu", "26.04", ("default", "ubuntu22", "ubuntu24", "ubuntu"), "ubuntu"),
+        ("Ubuntu", "26.04", ("default", "ubuntu22", "ubuntu24"), "default"),
+        ("Ubuntu", "26.04", ("ubuntu26",), "ubuntu26"),
         ("Ubuntu", "22.04", ("default", "ubuntu24", "ubuntu"), "ubuntu"),
         ("Ubuntu", "24.04", ("default", "ubuntu22", "ubuntu"), "ubuntu"),
         ("Ubuntu", "22.04", ("default", "ubuntu24"), "default"),
         ("Ubuntu", "24.04", ("default", "ubuntu22"), "default"),
         ("Ubuntu", "22.04", ("ubuntu22",), "ubuntu22"),
         ("Ubuntu", "24.04", ("ubuntu24",), "ubuntu24"),
-        ("Oracle", "8.10", ("default", "oraclelinux", "oraclelinux8"), "oraclelinux8"),
         ("Oracle", "9.6", ("default", "oraclelinux", "oraclelinux9"), "oraclelinux9"),
-        ("Oracle", "8.10", ("default", "oraclelinux9", "oraclelinux"), "oraclelinux"),
-        ("Oracle", "9.6", ("default", "oraclelinux8", "oraclelinux"), "oraclelinux"),
+        ("Oracle", "9.6", ("default", "oraclelinux"), "oraclelinux"),
         ("Ubuntu", "24.04", ("default", "oraclelinux"), "default"),
-        ("Oracle", "8.10", ("default", "oraclelinux9"), "default"),
-        ("Oracle", "9.6", ("default", "oraclelinux8"), "default"),
+        ("Oracle", "9.6", ("default", "ubuntu24"), "default"),
         ("Oracle", "9.6", ("oraclelinux9",), "oraclelinux9"),
     ],
 )
-def test_expander_selects_os_repository(expander, monkeypatch, distribution, os_version, selectors, expected):
+def test_expander_selects_os_repository(
+    expander, monkeypatch, architecture, distribution, os_version, selectors, expected
+):
+    monkeypatch.setattr(facts, "detect_architecture", lambda: architecture)
     monkeypatch.setattr(facts, "get_distribution", lambda: distribution)
     monkeypatch.setattr(facts, "get_distribution_version", lambda: os_version)
     value = {
@@ -363,7 +367,41 @@ def test_expander_selects_os_repository(expander, monkeypatch, distribution, os_
     }
 
 
-@pytest.mark.parametrize("unmatched_selector", ["oraclelinux", "ubuntu24"])
+@pytest.mark.parametrize("architecture", facts.SUPPORTED_ARCHITECTURES)
+@pytest.mark.parametrize("selector", ["ubuntu", "ubuntu26"])
+def test_expander_renders_ubuntu26_urls_and_caches(monkeypatch, tmp_path, architecture, selector):
+    monkeypatch.setattr(facts, "CACHE_PATH", tmp_path)
+    monkeypatch.setattr(facts, "detect_architecture", lambda: architecture)
+    monkeypatch.setattr(facts, "get_inventory_variable", lambda _: "24.11.0")
+    monkeypatch.setattr(facts, "get_distribution", lambda: "Ubuntu")
+    monkeypatch.setattr(facts, "get_distribution_version", lambda: "26.04")
+    value = {
+        "artifact": {
+            "default": {"version": "1.0", "url": "https://example.test/default.tar.gz"},
+            "ubuntu": {"version": "1.0", "url": "https://example.test/generic.tar.gz"},
+        }
+    }
+    value["artifact"][selector] = {
+        "version": "1.0",
+        "url": "https://example.test/{{ os_version_major }}/"
+        "artifact-{{ version }}-{{ os_version }}-{{ amd64_or_arm64 }}.tar.gz",
+    }
+
+    facts.validate_manifest(value)
+    facts.Expander().expand(value)
+
+    artifact = value["artifact"]
+    assert artifact["url"] == artifact[architecture]["url"]
+    assert artifact["cache"] == artifact[architecture]["cache"]
+    for target_architecture, deb_arch in [("x86_64", "amd64"), ("aarch64", "arm64")]:
+        filename = f"artifact-1.0-26.04-{deb_arch}.tar.gz"
+        assert artifact[target_architecture] == {
+            "url": f"https://example.test/26/{filename}",
+            "cache": str(tmp_path / target_architecture / "artifact" / filename),
+        }
+
+
+@pytest.mark.parametrize("unmatched_selector", ["oraclelinux", "ubuntu24", "ubuntu26"])
 def test_expander_prunes_unmatched_os_and_preserves_generic_siblings(expander, tmp_path, unmatched_selector):
     generic = {"version": "1.0", "url": "https://example.test/shared-{{ version }}.tar.gz"}
     # An invalid template in an unselected branch must never be rendered.
@@ -384,3 +422,25 @@ def test_expander_prunes_unmatched_os_and_preserves_generic_siblings(expander, t
     assert value["mixed"]["shared"]["cache"] == str(
         tmp_path / "noarch" / "mixed" / "shared" / "shared-1.0.tar.gz"
     )
+
+
+@pytest.mark.parametrize("architecture", facts.SUPPORTED_ARCHITECTURES)
+@pytest.mark.parametrize("os_version", ["22.04", "24.04", "26.04"])
+def test_openldap_manifest_preserves_ubuntu_authentication_packages(monkeypatch, architecture, os_version):
+    monkeypatch.setattr(facts, "detect_architecture", lambda: architecture)
+    monkeypatch.setattr(facts, "get_inventory_variable", lambda _: "26.11.0-1.oci")
+    monkeypatch.setattr(facts, "get_distribution", lambda: "Ubuntu")
+    monkeypatch.setattr(facts, "get_distribution_version", lambda: os_version)
+    manifest_path = FACTS_PATH.parent.parent / "versions.yaml"
+    manifest = facts.yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    facts.validate_manifest(manifest)
+    facts.Expander().expand(manifest)
+
+    packages = set(manifest["openldap"]["packages"])
+    assert all("=" not in package for package in packages)
+    assert {"slapd", "ldap-utils", "openssl"} <= packages
+    if os_version == "26.04":
+        assert "libpam-sss" in packages
+        assert not {"libpam-ldap", "libpam-ldapd", "nslcd"} & packages
+    else:
+        assert "libpam-ldap" in packages

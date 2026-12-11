@@ -31,7 +31,7 @@
 #   ansible_facts['oci_versions'].role['x86_64'].cache
 #
 # or
-# 
+#
 #   ansible_facts['oci_versions'].role.package.repo
 #   ansible_facts['oci_versions'].role.package.packages
 #
@@ -50,24 +50,90 @@
 #   ubuntu24:
 #     repo: "https://example.org/apt"
 #     packages: [container-toolkit]
+bootstrap:
+  uv:
+    default:
+      version: "0.13.7"
+      url:
+        - "https://releases.astral.sh/github/uv/releases/download/{{ version }}/uv-{{ architecture }}-unknown-linux-gnu.tar.gz"
+        - "https://github.com/astral-sh/uv/releases/download/{{ version }}/uv-{{ architecture }}-unknown-linux-gnu.tar.gz"
+  python:
+    # Build dates and filenames must match the pinned uv's Python download catalog.
+    default:
+      version: "3.12.16"
+      url:
+        - "https://releases.astral.sh/github/python-build-standalone/releases/download/20261026/cpython-{{ version }}%2B20261026-{{ architecture }}-unknown-linux-gnu-install_only_stripped.tar.gz"
+        - "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-{{ version }}%2B20261026-{{ architecture }}-unknown-linux-gnu-install_only_stripped.tar.gz"
+
+openldap:
+  # OL9 pins bridge its server/client repository mismatch; Ubuntu follows distro updates.
+  oraclelinux9:
+    # Oracle's EPEL mirror still ships a 2.6.8 server. Use the Fedora-signed
+    # 2.6.13 build with BaseOS 2.6.13 libraries and clients.
+    version: "2.6.13-2.el9"
+    url: "https://kojipkgs.fedoraproject.org/packages/openldap-epel/2.6.13/2.el9/data/signed/3228467c/{{ architecture }}/openldap-servers-{{ version }}.{{ architecture }}.rpm"
+    key_url: "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9"
+    packages:
+      - openldap-2.6.13-1.el9
+      - openldap-clients-2.6.13-1.el9
+  ubuntu22:
+    repo: "http://{{ 'ports.ubuntu.com/ubuntu-ports' if architecture == 'aarch64' else 'archive.ubuntu.com/ubuntu' }}"
+    packages:
+      - slapd
+      - ldap-utils
+      - libldap-2.5-0
+      - libldap-common
+      - openssl
+      - libpam-ldap
+  ubuntu24:
+    repo: "http://{{ 'ports.ubuntu.com/ubuntu-ports' if architecture == 'aarch64' else 'archive.ubuntu.com/ubuntu' }}"
+    packages:
+      - slapd
+      - ldap-utils
+      - libldap2
+      - libldap-common
+      - openssl
+      - libpam-ldap
+
+  ubuntu26:
+    repo: "http://{{ 'ports.ubuntu.com/ubuntu-ports' if architecture == 'aarch64' else 'archive.ubuntu.com/ubuntu' }}"
+    packages:
+      - slapd
+      - ldap-utils
+      - openssl
+      - libsasl2-dev
+      - libldap2-dev
+      - libssl-dev
+      - python3-pexpect
+      - rpcbind
+      - libpam-sss
+
+sssd:
+  ubuntu:
+    repo: "http://{{ 'ports.ubuntu.com/ubuntu-ports' if architecture == 'aarch64' else 'archive.ubuntu.com/ubuntu' }}"
+    packages: [sssd]
+  ubuntu26:
+    repo: "http://{{ 'ports.ubuntu.com/ubuntu-ports' if architecture == 'aarch64' else 'archive.ubuntu.com/ubuntu' }}"
+    packages: [sssd, sssd-ldap, libnss-sss, libpam-sss]
+
 nvidia_enroot:
   enroot:
     ubuntu:
-      version: "3.5.0"
+      version: "4.2.1"
       url: "https://github.com/NVIDIA/enroot/releases/download/v{{ version }}/enroot_{{ version }}-1_{{ architecture | maybe_amd64 | maybe_arm64 }}.deb"
     oraclelinux:
-      version: "3.5.0"
+      version: "4.2.1"
       url: "https://github.com/NVIDIA/enroot/releases/download/v{{ version }}/enroot-{{ version }}-1.el8.{{ architecture }}.rpm"
   enroot_caps:
     ubuntu:
-      version: "3.5.0"
+      version: "4.2.1"
       url: "https://github.com/NVIDIA/enroot/releases/download/v{{ version }}/enroot+caps_{{ version }}-1_{{ architecture | maybe_amd64 | maybe_arm64 }}.deb"
     oraclelinux:
-      version: "3.5.0"
+      version: "4.2.1"
       url: "https://github.com/NVIDIA/enroot/releases/download/v{{ version }}/enroot+caps-{{ version }}-1.el8.{{ architecture }}.rpm"
   enroot_check:
     default:
-      version: "3.5.0"
+      version: "4.2.1"
       url: "https://github.com/NVIDIA/enroot/releases/download/v{{ version }}/enroot-check_{{ version }}_{{ architecture }}.run"
 
 prometheus:
@@ -76,6 +142,10 @@ prometheus:
     url: "https://github.com/prometheus/prometheus/releases/download/v{{ version }}/prometheus-{{ version }}.linux-{{ architecture | maybe_amd64 | maybe_arm64 }}.tar.gz"
 
 metrics_exporter:
+  dcgm_exporter:
+    default:
+      version: "release-index"
+      url: "https://api.github.com/repos/NVIDIA/dcgm-exporter/releases?per_page=100"
   amd_device_metrics_exporter:
     ubuntu:
       repo: "https://repo.radeon.com/device-metrics-exporter/apt/1.4.0"
@@ -84,7 +154,7 @@ metrics_exporter:
       packages: [amdgpu-exporter]
   go:
     default:
-      version: "1.23.0"
+      version: "1.24.13"
       url: "https://go.dev/dl/go{{ version }}.linux-{{ amd64_or_arm64 }}.tar.gz"
   nccl:
     default:
@@ -212,11 +282,6 @@ slurm_rest_api:
       version: "7.10.0"
       url: "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/{{ version }}/openapi-generator-cli-{{ version }}.jar"
 
-openldap:
-  oraclelinux8:
-    version: "2.4.46-18"
-    url: "https://vault.centos.org/centos/8/PowerTools/{{ architecture }}/os/Packages/openldap-servers-{{ version }}.el8.{{ architecture }}.rpm"
-
 docker:
   ubuntu:
     repo: "https://download.docker.com/linux/ubuntu"
@@ -235,7 +300,7 @@ amd_container:
 
 nvidia_container:
   ubuntu:
-    repo: "https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list"
+    repo: "https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH)"
     key_url: "https://nvidia.github.io/libnvidia-container/gpgkey"
     packages: [libnvidia-container-tools, nvidia-container-toolkit]
   oraclelinux:

@@ -49,7 +49,7 @@ The script also validates:
 - LDAP TLS hostname verification with `openssl`
 
 If `/etc/ssl/certs/cluster-ca.crt` is missing, the script will also look for the
-cluster CA in common legacy locations such as `/config/key/cluster-ca.crt` and
+cluster CA in common legacy locations such as `/config/etc/keys/cluster-ca.crt` and
 copy it into place automatically.
 
 Notes:

@@ -83,6 +83,22 @@ When enabled, the stack creates the required policies and dynamic group for:
 - Cluster resize operations and boot-volume replacement.
 - Enabled monitoring, Lustre, and GPU memory-shape features.
 
+For non-Gov deployments, the tenancy policy also includes the following
+permission for the code-only Function's application to read its archive from
+Object Storage:
+
+```text
+Allow any-user to read objects in tenancy where all {request.principal.type = 'fnapp', request.principal.compartment.id = target.compartment.id}
+```
+
+This permits Functions applications to read objects in their own compartment.
+The stack creates the application and archive bucket in the target compartment
+and creates this policy before creating the code-only Function.
+
+For Gov deployments (`is_gov_cloud = true`), the stack instead creates a private
+container repository and a policy allowing Functions to read that repository.
+The user-supplied OCIR token must belong to a user allowed to push images there.
+
 ### Manually created runtime IAM
 
 > [!TIP]
@@ -96,9 +112,20 @@ The deployment policies above are required to create and update the
 stack. Keep dynamic groups and policies aligned with the cluster's enabled
 features and compartments.
 
+
 #### Policies for Functions
 
+For Gov Cloud container Functions, grant the Functions service access to the
+stack's private repository when **Create Policies** is disabled:
+
+```text
+Allow service FaaS to read repos in compartment id <compartment-ocid> where target.repo.name = '<cluster-name>-registry'
+```
+
+The archive-read permission below is only required for code-only Functions.
+
 The Function needs a [dynamic group](https://docs.oracle.com/en-us/iaas/Content/Identity/dynamicgroups/To_create_a_dynamic_group.htm) and permission to manage resources in the cluster compartment.
+The stack creates the function archive in Object Storage and creates the OCI Functions application in the selected target compartment. Before OCI Functions creates the code-only function, the application resource principal must be allowed to read an archive in its own compartment.
 
 ##### Create a dynamic group for the Function
 
@@ -114,6 +141,16 @@ Allow dynamic-group <function-dynamic-group> to manage all-resources in compartm
 
 Replace `<compartment-ocid>`, `<function-dynamic-group>`, and
 `<compartment-name>` with the values for the deployment.
+
+##### Grant applications access to the Object Storage compartment
+
+```
+Allow any-user to read objects in tenancy where all {request.principal.type = 'fnapp', request.principal.compartment.id = target.compartment.id}
+```
+
+This policy applies only when the Functions application and the archive object are in the same compartment. It lets a Functions application read objects in its own compartment, but not objects in another compartment. It is required even when Terraform uses an instance principal or Resource Manager to create the stack, because the Functions application reads the archive during function creation.
+
+For a stricter policy, limit access to the stack's archive bucket and object name. This requires a policy that is created for each stack after its Functions application and archive bucket exist.
 
 #### Policies for Queue
 
@@ -216,6 +253,29 @@ variables:
 - `ingest_oci_metrics = true` to ingest OCI infrastructure metrics into
   Prometheus through OCI Service Connector Hub, Streaming, and Telegraf.
 
+##### OCI bare metal host inventory policies
+
+The [OCI bare metal host inventory exporter](Monitoring.md#oci-bare-metal-host-inventory) requires access to regional
+host and firmware inventory.
+
+The monitoring instance's dynamic group requires these tenancy-level policies.
+When `create_policies = false`, add them in the tenancy's root compartment:
+
+```text
+Allow dynamic-group <node-dynamic-group> to {FIRMWARE_BUNDLE_INSPECT, FIRMWARE_BUNDLE_READ} in tenancy
+Allow dynamic-group <node-dynamic-group> to read compute-host-groups in tenancy
+Allow dynamic-group <node-dynamic-group> to read compute-bare-metal-hosts in tenancy
+Allow dynamic-group <node-dynamic-group> to read instance-family in tenancy
+```
+
+Replace `<node-dynamic-group>` with the dynamic group name, or
+`'identity-domain'/'dynamic-group'` for an identity-domain group. Stack-created
+groups include the monitoring node through the target compartment matching
+rule; existing groups must include it explicitly or through a matching rule.
+With `create_policies = true` and `cluster_monitoring` enabled, `iam.tf` provides
+these permissions; its existing `manage compute-bare-metal-hosts` rule covers
+host read access.
+
 ##### Grant the node dynamic group access to the cluster compartment
 
 ```text
@@ -245,10 +305,11 @@ This stack supports the operating systems and operating system combinations list
 
 | Management nodes | Compute nodes | Notes |
 |---|---|---|
-| Oracle Linux 8 | Oracle Linux 8 | Deprecated and planned for removal in a future release. New deployments should prefer Oracle Linux 9, Ubuntu 22.04, or Ubuntu 24.04. |
 | Oracle Linux 9 | Oracle Linux 9 | Preferred |
 | Ubuntu 22.04 | Ubuntu 22.04 | Preferred |
 | Ubuntu 24.04 | Ubuntu 24.04 | Preferred |
+
+This Stack version no longer supports Oracle Linux 8 provisioning.
 
 During deployment, set the username in Oracle Resource Manager to `opc` for
 Oracle Linux or `ubuntu` for Ubuntu, for both management and compute nodes.
@@ -276,7 +337,7 @@ corresponding OCI compute shapes.
 > driver compatibility before importing an artifact into a tenancy.
 
 Select Import from an Object Storage URL, choose the operating system (e.g. Oracle Linux or
-Canonical Ubuntu) and OCI as the image type, and retain the artifact filename in the 
+Canonical Ubuntu) and OCI as the image type, and retain the artifact filename in the
 custom-image name for traceability.
 
 > [!TIP]
@@ -291,26 +352,24 @@ custom-image name for traceability.
 
 **Supported shapes:** A100, H100, H200, B200, and B300 families.
 
+##### Ubuntu 26.04
+
+- [Kernel 7.0, GPU driver 620, CUDA 13.5, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-26.04-2026.11.05-0-KERNEL-ORACLE-7.0-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.11-0.oci)
+
 ##### Ubuntu 24.04
 
-- [Kernel 6.8, GPU driver 580.178.04 LTS, CUDA 13.2, and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-2026.09.18-0-6.8-DOCA-OFED-3.2.3-GPU-580.178.04-OPEN-CUDA-13.2-LTS-2026.10.19-0.oci)
-- [Kernel 6.8, GPU driver 595, CUDA 13.2, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-2026.09.18-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-GPU-595-OPEN-CUDA-13.2-2026.10.19-0.oci)
-- [Kernel 6.17, GPU driver 595, CUDA 13.2, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-2026.09.18-0-KERNEL-ORACLE-6.17-DOCA-OFED-3.5.0-GPU-595-OPEN-CUDA-13.2-2026.10.19-0.oci)
+- [Kernel 6.8, GPU driver 580.196.11 LTS, CUDA 13.2, and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-2026.11.05-0-6.8-DOCA-OFED-3.2.3-GPU-580.196.11-OPEN-CUDA-13.2-LTS-2026.12.10-0.oci)
+- [Kernel 6.8, GPU driver 620, CUDA 13.5, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-2026.11.05-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.10-0.oci)
+- [Kernel 7.0, GPU driver 620, CUDA 13.5, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-2026.11.05-0-KERNEL-ORACLE-7.0-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.11-0.oci)
 
 ##### Ubuntu 22.04
 
-- [Kernel 6.8, GPU driver 580.178.04 LTS, CUDA 13.2, and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-2026.09.18-0-6.8-DOCA-OFED-3.2.3-GPU-580.178.04-OPEN-CUDA-13.2-LTS-2026.10.19-0.oci)
-- [Kernel 6.8, GPU driver 595, CUDA 13.2, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-2026.09.18-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-GPU-595-OPEN-CUDA-13.2-2026.10.19-0.oci)
+- [Kernel 6.8, GPU driver 580.196.11 LTS, CUDA 13.2, and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-2026.11.05-0-6.8-DOCA-OFED-3.2.3-GPU-580.196.11-OPEN-CUDA-13.2-LTS-2026.12.10-0.oci)
+- [Kernel 6.8, GPU driver 620, CUDA 13.5, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-2026.11.05-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.10-0.oci)
 
 ##### Oracle Linux 9
 
-- [GPU driver 595, CUDA 13.2, RHCK, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Oracle-Linux-9.7-2026.06.15-1-KERNEL-RHCK-DOCA-OFED-3.5.0-GPU-595-OPEN-CUDA-13.2-2026.10.19-0.oci)
-
-##### Oracle Linux 8
-
-Oracle Linux 8 is deprecated for new deployments.
-
-- [GPU driver 595, CUDA 13.2, RHCK, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Oracle-Linux-8.10-2026.09.18-0-KERNEL-RHCK-DOCA-OFED-3.5.0-GPU-595-OPEN-CUDA-13.2-2026.10.19-0.oci)
+- [GPU driver 620, CUDA 13.5, RHCK, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.10-0.oci)
 
 </details>
 
@@ -321,15 +380,19 @@ Oracle Linux 8 is deprecated for new deployments.
 
 **Supported shapes:** GB200 and GB300 families.
 
+##### Ubuntu 26.04
+
+- [Kernel 7.0, GPU driver 620, CUDA 13.5, Arm64, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-26.04-aarch64-2026.11.05-0-KERNEL-ORACLE-7.0-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.10-0.oci)
+
 ##### Ubuntu 24.04
 
-- [Kernel 6.8, GPU driver 580.178.04 LTS, CUDA 13.2, Arm64, and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-aarch64-2026.09.18-0-KERNEL-NVIDIA-64K-6.8-DOCA-OFED-3.2.3-GPU-580.178.04-OPEN-CUDA-13.2-LTS-2026.10.19-0.oci)
-- [Kernel 6.17, GPU driver 595, CUDA 13.2, Arm64, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-aarch64-2026.09.18-0-KERNEL-NVIDIA-64K-6.17-DOCA-OFED-3.5.0-GPU-595-OPEN-CUDA-13.2-2026.10.19-0.oci)
+- [Kernel 6.8, GPU driver 580.196.11 LTS, CUDA 13.2, Arm64 (64K pages), and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-aarch64-2026.11.05-0-KERNEL-NVIDIA-64K-6.8-DOCA-OFED-3.2.3-GPU-580.196.11-OPEN-CUDA-13.2-LTS-2026.12.10-0.oci)
+- [Kernel 7.0, GPU driver 620, CUDA 13.5, Arm64 (64K pages), and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-aarch64-2026.11.05-0-KERNEL-NVIDIA-64K-7.0-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.10-0.oci)
 
 ##### Ubuntu 22.04
 
-- [Kernel 6.8, GPU driver 580.178.04 LTS, CUDA 13.2, Arm64, and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-aarch64-2026.09.18-0-KERNEL-NVIDIA-64K-6.8-DOCA-OFED-3.2.3-GPU-580.178.04-OPEN-CUDA-13.2-LTS-2026.10.19-0.oci)
-- [Kernel 6.8, GPU driver 595, CUDA 13.2, Arm64, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-aarch64-2026.09.18-0-KERNEL-NVIDIA-64K-6.8-DOCA-OFED-3.5.0-GPU-595-OPEN-CUDA-13.2-2026.10.19-0.oci)
+- [Kernel 6.8, GPU driver 580.196.11 LTS, CUDA 13.2, Arm64 (64K pages), and DOCA-OFED 3.2.3](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-aarch64-2026.11.05-0-KERNEL-NVIDIA-64K-6.8-DOCA-OFED-3.2.3-GPU-580.196.11-OPEN-CUDA-13.2-LTS-2026.12.10-0.oci)
+- [Kernel 6.8, GPU driver 620, CUDA 13.5, Arm64 (64K pages), and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-aarch64-2026.11.05-0-KERNEL-NVIDIA-64K-6.8-DOCA-OFED-3.5.0-GPU-620-OPEN-CUDA-13.5-2026.12.10-0.oci)
 
 </details>
 
@@ -340,26 +403,24 @@ Oracle Linux 8 is deprecated for new deployments.
 
 **Supported shapes:** MI300X and MI355X families.
 
+##### Ubuntu 26.04
+
+- [MI300X/MI355X CX-7: kernel 7.0, ROCm 10.2.0, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-26.04-2026.11.05-0-KERNEL-ORACLE-7.0-DOCA-OFED-3.5.0-AMD-ROCM-10.2.0-2026.12.10-0.oci)
+
 ##### Ubuntu 24.04
 
-- [MI300X/MI355X CX-7: kernel 6.8, ROCm 10.0, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-2026.09.18-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-AMD-ROCM-10.0-2026.10.19-0.oci)
-- [MI300X/MI355X CX-7: kernel 6.17, ROCm 10.0, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-2026.09.18-0-KERNEL-ORACLE-6.17-DOCA-OFED-3.5.0-AMD-ROCM-10.0-2026.10.19-0.oci)
+- [MI300X/MI355X CX-7: kernel 6.8, ROCm 10.2.0, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-2026.11.05-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-AMD-ROCM-10.2.0-2026.12.10-0.oci)
+- [MI300X/MI355X CX-7: kernel 7.0, ROCm 10.2.0, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-2026.11.05-0-KERNEL-ORACLE-7.0-DOCA-OFED-3.5.0-AMD-ROCM-10.2.0-2026.12.11-0.oci)
 
 ##### Ubuntu 22.04
 
-- [MI300X/MI355X CX-7: kernel 6.8, ROCm 10.0, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-2026.09.18-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-AMD-ROCM-10.0-2026.10.19-0.oci)
-- [MI355X Pollara: kernel 6.8, Pollara 1.117.5-a-56, and ROCm 7.2.4](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-2026.09.18-0-KERNEL-ORACLE-6.8-POLLARA-1.117.5-a-56-AMD-ROCM-7.2.4-2026.10.19-0.oci)
-- [MI355X Pollara: kernel 6.8, Pollara 1.117.5-a-77, and ROCm 7.2.4](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-2026.09.18-0-KERNEL-ORACLE-6.8-POLLARA-1.117.5-a-77-AMD-ROCM-7.2.4-2026.10.19-0.oci)
+- [MI300X/MI355X CX-7: kernel 6.8, ROCm 10.2.0, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-2026.11.05-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-AMD-ROCM-10.2.0-2026.12.10-0.oci)
+- [MI355X Pollara: kernel 6.8, Pollara 1.117.5-a-56, and ROCm 7.2.4](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-2026.11.05-0-KERNEL-ORACLE-6.8-POLLARA-1.117.5-a-56-AMD-ROCM-7.2.4-2026.12.11-0.oci)
+- [MI355X Pollara: kernel 6.8, Pollara 1.117.5-a-77, and ROCm 7.2.4](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-2026.11.05-0-KERNEL-ORACLE-6.8-POLLARA-1.117.5-a-77-AMD-ROCM-7.2.4-2026.12.11-0.oci)
 
 ##### Oracle Linux 9
 
-- [ROCm 10.0, RHCK, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Oracle-Linux-9.7-2026.06.15-1-KERNEL-RHCK-DOCA-OFED-3.5.0-AMD-ROCM-10.0-2026.10.19-0.oci)
-
-##### Oracle Linux 8
-
-Oracle Linux 8 is deprecated for new deployments.
-
-- [ROCm 7.2.4, RHCK, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Oracle-Linux-8.10-2026.09.18-0-KERNEL-RHCK-DOCA-OFED-3.5.0-AMD-ROCM-724-2026.10.19-0.oci)
+- [ROCm 10.2.0, RHCK, and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-AMD-ROCM-10.2.0-2026.12.10-0.oci)
 
 </details>
 
@@ -370,23 +431,21 @@ Oracle Linux 8 is deprecated for new deployments.
 
 These images have no NVIDIA drivers and support compatible CPU and HPC shapes.
 
+##### Ubuntu 26.04
+
+- [Kernel 7.0 and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-26.04-2026.11.05-0-KERNEL-ORACLE-7.0-DOCA-OFED-3.5.0-2026.12.10-0.oci)
+
 ##### Ubuntu 24.04
 
-- [Kernel 6.8 and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-24.04-2026.09.18-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-2026.10.19-0.oci)
+- [Kernel 6.8 and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-24.04-2026.11.05-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-2026.12.10-0.oci)
 
 ##### Ubuntu 22.04
 
-- [Kernel 6.8 and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Canonical-Ubuntu-22.04-2026.09.18-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-2026.10.19-0.oci)
+- [Kernel 6.8 and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Canonical-Ubuntu-22.04-2026.11.05-0-KERNEL-ORACLE-6.8-DOCA-OFED-3.5.0-2026.12.10-0.oci)
 
 ##### Oracle Linux 9
 
-- [RHCK and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Oracle-Linux-9.7-2026.06.15-1-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.10.19-0.oci)
-
-##### Oracle Linux 8
-
-Oracle Linux 8 is deprecated for new deployments.
-
-- [RHCK and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.10.19/Oracle-Linux-8.10-2026.09.18-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.10.19-0.oci)
+- [RHCK and DOCA-OFED 3.5.0](https://idxzjcdglx2s.objectstorage.eu-frankfurt-1.oci.customer-oci.com/p/ZPwaXxeidz3BPrdzEQt_9r-CnrWWOUR_DQ7sB60j3-lqq5bXhLL0LF43J-QYGaua/n/idxzjcdglx2s/b/oci-hpc-image-builds/o/images/release/2026.12.11/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0.oci)
 
 </details>
 

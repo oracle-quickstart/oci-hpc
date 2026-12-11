@@ -9,5 +9,5 @@ This directory contains manually run cluster operations, diagnostics, and reposi
 - `development/` generates checked-in project artifacts.
 - `diagnostics/` collects health data and runs GPU, firmware, and RDMA checks.
 - `ldap/` migrates LDAP data and manages Grafana LDAP authentication.
-- `monitoring/` checks monitoring services and Slurm exporters.
+- `monitoring/` contains service usage collectors, sizing tools, and exporter checks.
 - `node-configuration/` applies host-level configuration changes.

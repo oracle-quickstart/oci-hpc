@@ -1,0 +1,7 @@
+---
+- name: Restart OCI Host API exporter
+  become: true
+  ansible.builtin.systemd:
+    name: oci-host-exporter
+    state: restarted
+    daemon_reload: true

@@ -1,24 +1,43 @@
 ---
-- name: Update ssh configuration
-  ansible.builtin.copy:
-    src: files/ssh_config
+- name: Update ssh client configuration
+  ansible.builtin.template:
+    src: ssh_config.j2
     dest: /etc/ssh/ssh_config
     owner: root
     group: root
     mode: "0644"
+    validate: /usr/bin/ssh -G -F %s localhost
 
-- name: Install private ssh key on all nodes
-  ansible.builtin.copy:
-    dest: "/home/{{ cluster_admin_user }}/.ssh/id_ed25519"
-    src: "/config/key/cluster.key"
-    owner: "{{ cluster_admin_user }}"
-    group: "{{ cluster_admin_user }}"
-    mode: "0600"
+- name: Create node-local authorized key directory
+  ansible.builtin.file:
+    path: /etc/ssh/authorized_keys
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
 
-- name: Install public ssh key on all nodes
+- name: Install deployment authorized keys
   ansible.builtin.copy:
-    dest: "/home/{{ cluster_admin_user }}/.ssh/id_ed25519.pub"
-    src: "/config/key/public"
-    owner: "{{ cluster_admin_user }}"
-    group: "{{ cluster_admin_user }}"
+    src: /config/etc/keys/public
+    dest: "/etc/ssh/authorized_keys/{{ cluster_admin_user }}"
+    owner: root
+    group: root
     mode: "0644"
+
+- name: Ensure SSH privilege separation directory exists
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Keep deployment authorization independent of HOME
+  ansible.builtin.blockinfile:
+    path: /etc/ssh/sshd_config
+    insertbefore: BOF
+    marker: "# {mark} OCI HPC authorized keys"
+    block: |
+      AuthorizedKeysFile /etc/ssh/authorized_keys/%u .ssh/authorized_keys .ssh/authorized_keys2
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload SSH daemon

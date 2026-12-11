@@ -75,7 +75,7 @@ Deployment steps:
   - [Recover local NVMe storage](documentation/LocaldiskRecovery.md)
   - [Centralized logging and troubleshooting](documentation/Troubleshooting.md)
 - **Reference**
-  - [Slurm monitoring metrics decision record](documentation/adr-slurm-monitoring-mysql-for-high-granularity-metrics.md)
+  - [Slurm monitoring metrics decision record](adr/adr-slurm-monitoring-mysql-for-high-granularity-metrics.md)
   - [Package versioning decision record](documentation/adr-versioning.md)
 
 ## Examples

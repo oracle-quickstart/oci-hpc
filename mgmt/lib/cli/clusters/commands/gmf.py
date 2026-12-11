@@ -3,6 +3,8 @@ import click
 from lib.ociwrap import get_available_memory_fabric_targets
 
 
+# Size NVLink multicast for a full GB200 or GB300 NVL72 fabric at GMC creation.
+DEFAULT_GMC_TARGET_SIZE = 18
 UNKNOWN_HPC_ISLAND_VALUES = {"", "None", "none", "null"}
 
 

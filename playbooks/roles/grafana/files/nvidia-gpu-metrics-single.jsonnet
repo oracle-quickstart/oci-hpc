@@ -23,7 +23,7 @@ g.dashboard.new('NVIDIA GPU Metrics')
 + g.dashboard.withPanels([
     statPanel(
       'Detected GPU',
-      'gpu_available_count{hostname=~"$hostname", oci_name=~"$oci_name"}',
+      'node_gpu_detected_count{hostname=~"$hostname", oci_name=~"$oci_name"}',
       {w:4, h:4, x:0, y:0}
     ),
     tempGuagePanel(

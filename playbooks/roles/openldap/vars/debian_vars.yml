@@ -1,16 +1,7 @@
 ---
 # vars file for openldap
 
-openldap_packages:
-  - slapd
-  - ldap-utils
-  - openssl
-  - libsasl2-dev
-  - libldap2-dev
-  - libssl-dev
-  - python3-pexpect
-  - rpcbind
-  - libpam-ldap
+openldap_packages: "{{ ansible_facts['oci_versions'].openldap.packages }}"
 
 openldap_default_user: openldap
 openldap_default_group: openldap

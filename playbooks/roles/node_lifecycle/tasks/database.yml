@@ -1,0 +1,51 @@
+---
+- name: Set lifecycle database client addresses
+  ansible.builtin.set_fact:
+    node_lifecycle_grafana_ip: "{{ hostvars[monitoring_hostname].ansible_host }}"
+    node_lifecycle_db_service: "{{ 'mariadb' if ansible_facts['os_family'] == 'Debian' else 'mysqld' }}"
+
+- name: Enable controller MySQL TCP access for Grafana and compute clients
+  ansible.builtin.copy:
+    dest: >-
+      {{ '/etc/mysql/mariadb.conf.d/99-oci-hpc-node-lifecycle.cnf'
+         if ansible_facts['os_family'] == 'Debian' else '/etc/my.cnf.d/99-oci-hpc-node-lifecycle.cnf' }}
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [mysqld]
+      bind-address=0.0.0.0
+  register: node_lifecycle_listener
+
+- name: Apply controller MySQL listener change
+  ansible.builtin.service:
+    name: "{{ node_lifecycle_db_service }}"
+    state: restarted
+  when: node_lifecycle_listener.changed
+
+- name: Generate the dedicated lifecycle reader password
+  ansible.builtin.set_fact:
+    node_lifecycle_reader_password: >-
+      {{ lookup('ansible.builtin.password',
+         '/etc/opt/oci-hpc/passwords/mysql/node-lifecycle.txt length=32 chars=ascii_letters,digits') }}
+  no_log: true
+
+- name: Protect the lifecycle reader password file
+  ansible.builtin.file:
+    path: /etc/opt/oci-hpc/passwords/mysql/node-lifecycle.txt
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Create the Grafana reader for its source host only
+  community.mysql.mysql_user:
+    config_file: /root/.my.cnf
+    name: node_lifecycle_grafana
+    host: "{{ item }}"
+    password: "{{ node_lifecycle_reader_password }}"
+    priv:
+      clusterDB.nodes: SELECT
+      clusterDB.terminated_nodes: SELECT
+    state: present
+  loop: "{{ ([node_lifecycle_grafana_ip, 'localhost'] if monitoring_hostname == controller_hostname else [node_lifecycle_grafana_ip]) | unique }}"
+  no_log: true

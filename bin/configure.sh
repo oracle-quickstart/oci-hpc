@@ -28,11 +28,8 @@ echo "Using inventory: $inventory"
 
 source "$(dirname "$0")/setup_environment.sh"
 
-echo "VENV OS Architecture: $VENV_OS_ARCH"
-
 if [[ -f /config/playbooks/inventory ]]; then
   echo "Processing inventory file..."
-  sed -i "s|##VENV_OS_ARCH##|$VENV_OS_ARCH|g" /config/playbooks/inventory
   sudo mkdir -p /etc/ansible
   sudo cp /config/playbooks/inventory /etc/ansible/hosts
 fi
@@ -63,9 +60,9 @@ echo "ANSIBLE_CONFIG: $ANSIBLE_CONFIG"
 
 
 run_with_retry 3 10 "Ansible setup" env ANSIBLE_HOST_KEY_CHECKING=False timeout 5m \
-  "${VENV_PATH}/bin/ansible" --private-key ~/.ssh/cluster.key all -m setup --tree /tmp/ansible
+  "${VENV_PATH}/bin/ansible" --private-key /config/etc/keys/cluster.key all -m setup --tree /tmp/ansible
 echo "Ansible setup complete, starting playbook execution..."
-ANSIBLE_HOST_KEY_CHECKING=False "${VENV_PATH}/bin/ansible-playbook" --private-key ~/.ssh/cluster.key "$playbook" -i "$inventory"
+ANSIBLE_HOST_KEY_CHECKING=False "${VENV_PATH}/bin/ansible-playbook" --private-key /config/etc/keys/cluster.key "$playbook" -i "$inventory"
 
 
 echo "Cluster configuration complete"

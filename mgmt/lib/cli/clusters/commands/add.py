@@ -1,6 +1,7 @@
 import click
 from lib.cli import completion
 from lib.cli.clusters.commands.gmf import (
+    DEFAULT_GMC_TARGET_SIZE,
     resolve_cluster_hpc_island,
     resolve_fabric_targets,
     resolve_memory_cluster_name,
@@ -17,7 +18,7 @@ def add():
 
     Available subcommands:\n
       - node: Add compute nodes to a cluster\n
-      - memory-fabric: Add nodes to a memory fabric
+      - memory-fabric: Create a GMC on each selected GMF in an existing cluster
     """
     pass
 
@@ -88,11 +89,16 @@ def node(count, cluster, names, memorycluster):
 @click.option('--memorycluster', required=False, help='Name for the memory cluster', shell_complete=completion.complete_memory_clusters)
 @click.option('--computeclusterocid', required=False, help='OCID of the compute cluster when adding memory cluster to existing compute cluster. By default, looking at all Compute clusters with the cluster name.')
 @click.option('--instancetype', required=False, help='Instance type for the nodes; will use one from the existing node if not specified', shell_complete=completion.complete_configurations_compute)
-@click.option('--targetsize', type=int, required=False, default=18, help='Target size for the memory cluster, default to 18 if tenancy is whitelisted, use 0 to deactivate')
+@click.option(
+    '--targetsize',
+    type=int,
+    default=DEFAULT_GMC_TARGET_SIZE,
+    help=f'GMC scaling target. Defaults to {DEFAULT_GMC_TARGET_SIZE}. Use 0 to omit the scale config.',
+)
 @click.option('--minimum-gmc-size', '--minimum_gmc_size', 'minimum_gmc_size', type=click.IntRange(min=1), required=False, help='Only use GPU memory fabrics with at least this many AVAILABLE hosts')
 @click.option('--dump-command', is_flag=True, default=False, help='Resolve variables and print the equivalent OCI raw-request command without creating the memory cluster')
 def memory_fabric(count, cluster, fabric, all_fabrics, compute_local_block_id, compute_network_block_id, compute_hpc_island_id, memorycluster, instancetype, computeclusterocid, targetsize, minimum_gmc_size, dump_command):
-    """Add nodes to a memory fabric.\n
+    """Create a GMC on each selected GMF in an existing cluster.\n
   Example:\n
 
   mgmt clusters add memory-fabric --count 1 --cluster mycluster --fabric

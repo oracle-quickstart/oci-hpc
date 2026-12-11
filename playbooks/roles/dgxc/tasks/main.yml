@@ -1,6 +1,9 @@
 ---
 - name: Install DGXC shared components
   ansible.builtin.import_tasks: shared-components.yml
+  environment:
+    UV_CACHE_DIR: "{{ uv_cache_path }}"
+    UV_PYTHON_INSTALL_DIR: "{{ dgxc_venv_root_path }}/python"
   when: dgxc_install_shared_components | bool
 
 - name: Install DGXC node wrappers and environment loader

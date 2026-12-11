@@ -1,2 +1,3 @@
 ---
-- include_tasks: common.yml
+- name: Configure common hosts file entries
+  include_tasks: common.yml

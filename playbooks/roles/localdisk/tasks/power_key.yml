@@ -1,0 +1,49 @@
+---
+# Use the active array's level: an existing array may differ from redundancy.
+- name: Read active RAID level
+  ansible.builtin.command: cat /sys/block/md0/md/level
+  register: localdisk_raid_level
+  changed_when: false
+  check_mode: false
+
+- name: Ensure logind drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d
+    state: directory
+    mode: "0755"
+  when: localdisk_raid_level.stdout != 'raid0'
+
+# OCI soft reboots use the ACPI power key. This bypasses all shutdown block
+# inhibitors for that key, including the udisksd lock during md sync/check jobs.
+- name: Allow the power key to ignore shutdown inhibitors for RAID
+  ansible.builtin.copy:
+    dest: /etc/systemd/logind.conf.d/90-localdisk-power-key.conf
+    content: |
+      [Login]
+      PowerKeyIgnoreInhibited=yes
+    mode: "0644"
+  register: localdisk_power_key_config
+  when: localdisk_raid_level.stdout != 'raid0'
+
+- name: Remove RAID power key override for RAID0
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d/90-localdisk-power-key.conf
+    state: absent
+  register: localdisk_power_key_removed
+  when: localdisk_raid_level.stdout == 'raid0'
+
+- name: Check whether logind is running
+  ansible.builtin.systemd:
+    name: systemd-logind
+  register: localdisk_logind_active
+  changed_when: false
+  when: localdisk_power_key_config.changed or localdisk_power_key_removed.changed
+
+# SIGHUP also works on OL8's systemd, which does not support logind reload.
+# Slurm may stop and mask logind; leave it stopped in that case.
+- name: Reload running logind after power key configuration changes
+  ansible.builtin.command: systemctl kill -s HUP systemd-logind
+  changed_when: true
+  when:
+    - localdisk_power_key_config.changed or localdisk_power_key_removed.changed
+    - localdisk_logind_active.status.ActiveState == 'active'

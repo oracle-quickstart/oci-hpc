@@ -76,8 +76,8 @@ DCGM_FI_DEV_SERIAL,            label, Device Serial Number
 # DCGM_FI_DEV_INFOROM_IMAGE_VER, label, Inforom image version
 # DCGM_FI_DEV_VBIOS_VERSION,     label, VBIOS version of the device
 DCGM_FI_DEV_ROW_REMAP_PENDING, gauge, Whether remapping of rows is pending
-{% if dcgm_dev_count_supported | bool %}
-# Keep DEV_COUNT only for the pre-4.6 exporter renderer. DCGM exporter 4.6+
+{% if dcgm_version is version('4.6.0', '<') %}
+# Keep DEV_COUNT only for DCGM versions before 4.6. DCGM 4.6+
 # combines metric groups and fails when the NVSwitch sample labels collide.
 DCGM_FI_DEV_COUNT, gauge, Number of Devices on the node
 {% endif %}
@@ -93,7 +93,7 @@ DCGM_FI_PROF_DRAM_ACTIVE,        gauge, Ratio of cycles the device memory interf
 DCGM_FI_PROF_PIPE_FP64_ACTIVE,   gauge, Ratio of cycles the fp64 pipes are active (0.0-1.0).
 DCGM_FI_PROF_PIPE_FP32_ACTIVE,   gauge, Ratio of cycles the fp32 pipes are active (0.0-1.0).
 DCGM_FI_PROF_PIPE_FP16_ACTIVE,   gauge, Ratio of cycles the fp16 pipes are active (0.0-1.0).
-{% if dcgm_major_version | int >= 4 %}
+{% if dcgm_version is version('4.0.0', '>=') %}
 # DCGM 4.x+ only metrics
 DCGM_EXP_GPU_HEALTH_STATUS, counter, DCGM reported health status
 {% endif %}

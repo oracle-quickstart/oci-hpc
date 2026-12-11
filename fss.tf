@@ -1,3 +1,8 @@
+data "oci_resource_search" "home_fss" {
+  count = local.reuse_home_fss ? 1 : 0
+  query = "query filesystem resources where identifier == ${jsonencode(var.home_fss_id)}"
+}
+
 resource "oci_file_storage_file_system" "FSS" {
   count               = var.add_nfs && var.create_fss == "new" ? 1 : 0
   availability_domain = var.fss_ad
@@ -38,7 +43,7 @@ resource "oci_file_storage_file_system" "config_fss" {
 }
 
 resource "oci_file_storage_file_system" "FSS_home" {
-  count               = var.add_nfs && var.create_fss == "new" && var.shared_home == "fss" ? 1 : 0
+  count               = local.create_home_fss ? 1 : 0
   availability_domain = var.fss_ad
   compartment_id      = var.fss_compartment
   display_name        = "${local.cluster_name}-fss-home"
@@ -108,21 +113,27 @@ resource "oci_file_storage_export" "FSSExport" {
 }
 
 resource "oci_file_storage_export" "FSSExport_home" {
-  count          = var.add_nfs && var.create_fss == "new" && var.shared_home == "fss" ? (var.mount_target_count == 0 ? 1 : var.mount_target_count) : 0
-  export_set_id  = var.mount_target_count == 0 ? oci_file_storage_mount_target.config_fss_mount_target.export_set_id : oci_file_storage_mount_target.FSSMountTarget[count.index].export_set_id
-  file_system_id = oci_file_storage_file_system.FSS_home[0].id
+  count          = local.reuse_home_fss ? 1 : (local.create_home_fss ? (var.mount_target_count == 0 ? 1 : var.mount_target_count) : 0)
+  export_set_id  = local.reuse_home_fss || var.mount_target_count == 0 ? oci_file_storage_mount_target.config_fss_mount_target.export_set_id : oci_file_storage_mount_target.FSSMountTarget[count.index].export_set_id
+  file_system_id = local.home_fss_id
   path           = "/home"
   export_options {
     source          = data.oci_core_vcn.vcn.cidr_block
     access          = "READ_WRITE"
     identity_squash = "NONE"
   }
+
+  lifecycle {
+    precondition {
+      condition     = local.reuse_home_fss ? contains(data.oci_resource_search.home_fss[0].results[*].availability_domain, var.ad) : true
+      error_message = "The file system specified by home_fss_id must be visible to OCI Resource Search and in the cluster Availability Domain (${var.ad}) to use the /config mount target."
+    }
+  }
 }
 
 resource "null_resource" "fss_home_dependency" {
   triggers = {
-    # This will only be set if FSS is created
-    fss_export_home_id = var.add_nfs && var.create_fss == "new" && var.shared_home == "fss" ? oci_file_storage_export.FSSExport_home[0].id : ""
+    fss_export_home_id = local.reuse_home_fss || local.create_home_fss ? oci_file_storage_export.FSSExport_home[0].id : ""
   }
 }
 

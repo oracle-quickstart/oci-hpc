@@ -1,0 +1,28 @@
+---
+- name: Install OCI Host API exporter
+  become: true
+  ansible.builtin.copy:
+    src: oci_host_exporter.py
+    dest: /usr/local/bin/oci_host_exporter.py
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart OCI Host API exporter
+
+- name: Install OCI Host API exporter service
+  become: true
+  ansible.builtin.template:
+    src: oci-host-exporter.service.j2
+    dest: /etc/systemd/system/oci-host-exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart OCI Host API exporter
+
+- name: Enable and start OCI Host API exporter
+  become: true
+  ansible.builtin.systemd:
+    name: oci-host-exporter
+    enabled: true
+    state: started
+    daemon_reload: true

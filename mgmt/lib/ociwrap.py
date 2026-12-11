@@ -347,59 +347,131 @@ def run_boot_volume_swap(node,image_ocid,size):
             logger.error(f"Error: {e}")
     time.sleep(1)
 
-def log_terminate_timeout(node, timeout_error):
+def termination_is_confirmed(node) -> bool:
+    """Only an explicit OCI TERMINATED state permits database archival."""
     try:
         state = CLIENTS.compute_client.get_instance(node.ocid).data.lifecycle_state
-    except oci.exceptions.ServiceError as e:
-        if e.status == 404:
-            logger.info(f"Node {node.hostname} is already terminated: {e.code}")
-        else:
-            logger.error(f"Timed out waiting for {node.hostname} to terminate and failed to read current OCI state: {e}")
-        return
+    except (oci.exceptions.ServiceError, oci.exceptions.RequestException, oci.exceptions.ConnectTimeout) as e:
+        # NotAuthorizedOrNotFound (404) can also mean lost access.
+        logger.error(f"Cannot confirm termination of {node.hostname}; retaining active database record: {e}")
+        return False
 
     if state == "TERMINATED":
-        logger.info(f"Node {node.hostname} is terminated; OCI waiter timed out before observing completion")
-    else:
-        logger.error(f"Timed out waiting for {node.hostname} to terminate: {timeout_error}; current OCI state is {state}")
+        return True
+    logger.info(f"Deferring archival of {node.hostname}; current OCI state is {state}")
+    return False
 
-def run_terminate(node):
-    cluster_type,cluster_ocid,instance_pool_ocid = get_instance_type(node)
+def _log_boot_volume_preservation(node):
+    """Identify the attached boot volume before any lifecycle operation."""
+    instance = CLIENTS.compute_client.get_instance(node.ocid).data
+    attachments = oci.pagination.list_call_get_all_results(
+        CLIENTS.compute_client.list_boot_volume_attachments,
+        instance.availability_domain,
+        instance.compartment_id,
+        instance_id=node.ocid,
+    ).data
+    boot_volume_ids = [
+        attachment.boot_volume_id
+        for attachment in attachments
+        if attachment.lifecycle_state == "ATTACHED" and attachment.boot_volume_id
+    ]
+    if len(boot_volume_ids) != 1:
+        raise ValueError(
+            f"Expected one attached boot volume for {node.ocid}, found {len(boot_volume_ids)}; "
+            "detachment and termination were not submitted"
+        )
+    logger.info(
+        "Boot volume preservation requested for node %s (instance %s): %s",
+        node.hostname,
+        node.ocid,
+        boot_volume_ids[0],
+    )
+
+
+def _detach_instance_for_preservation(node, instance_pool_ocid):
+    """Detach without auto-termination; only a successful detach permits termination."""
+    logger.info(f"Detaching {node.ocid} without termination and decrementing pool size before preserving its boot volume")
+    instance_details = oci.core.models.DetachInstancePoolInstanceDetails(
+        instance_id=node.ocid,
+        is_auto_terminate=False,
+        is_decrement_size=True,
+    )
+    detach_result = CLIENTS.compute_management_client_composite_operations.detach_instance_pool_instance_and_wait_for_work_request(
+        instance_pool_ocid,
+        instance_details,
+        work_request_states=["SUCCEEDED", "FAILED", "CANCELED"],
+        waiter_kwargs={'max_wait_seconds': 600},
+    )
+    if getattr(detach_result.data, "status", None) != "SUCCEEDED":
+        raise ValueError(f"Pool detachment did not succeed for {node.ocid}; termination was not submitted")
+    logger.info(f"Detached {node.ocid}; if termination fails, the instance remains outside pool {instance_pool_ocid}")
+
+
+def run_terminate(node, preserve_boot_volume=False) -> bool:
+    """Return whether the termination operation succeeded."""
+    operation_kwargs = {"operation_kwargs": {"preserve_boot_volume": True}} if preserve_boot_volume else {}
     try:
-        if cluster_type == "SA" or cluster_type == "CC":
+        cluster_type,cluster_ocid,instance_pool_ocid = get_instance_type(node)
+        if preserve_boot_volume:
+            if cluster_type not in ("SA", "CC", "IPA", "CN"):
+                raise ValueError(f"Unsupported instance type {cluster_type} for {node.ocid}")
+            _log_boot_volume_preservation(node)
+            if cluster_type in ("IPA", "CN"):
+                _detach_instance_for_preservation(node, instance_pool_ocid)
+        if cluster_type in ("SA", "CC") or preserve_boot_volume:
             logger.info(f"Terminating node with details {node.hostname}, {node.oci_name}, {node.ip_address}, {node.serial}")
             if hasattr(CLIENTS.compute_client_composite_operations, "terminate_instance_and_wait_for_work_request"):
-                CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_work_request(node.ocid,work_request_states=["STATUS_SUCCEEDED", "SUCCEEDED"],waiter_kwargs={'max_wait_seconds': 600})
+                CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_work_request(node.ocid,work_request_states=["STATUS_SUCCEEDED", "SUCCEEDED"],waiter_kwargs={'max_wait_seconds': 600},**operation_kwargs)
             else:
-                CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_state(node.ocid,wait_for_states=["TERMINATING", "TERMINATED"],waiter_kwargs={'max_wait_seconds': 600})
+                CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_state(node.ocid,wait_for_states=["TERMINATED"],waiter_kwargs={'max_wait_seconds': 600},**operation_kwargs)
         elif cluster_type == "IPA" or cluster_type == "CN":
             logger.info(f"Terminating node with details {node.hostname}, {node.oci_name}, {node.ip_address}, {node.serial}")
             instance_details = oci.core.models.DetachInstancePoolInstanceDetails(instance_id=node.ocid,is_auto_terminate=True,is_decrement_size=True)
             CLIENTS.compute_management_client_composite_operations.detach_instance_pool_instance_and_wait_for_work_request(instance_pool_ocid,instance_details,waiter_kwargs={'max_wait_seconds': 600})
+        else:
+            logger.error(f"Unsupported instance type for termination of {node.hostname}: {cluster_type}")
+            return False
     except (
         oci.exceptions.CompositeOperationError,
         oci.exceptions.MaximumWaitTimeExceeded,
         oci.exceptions.ServiceError,
+        oci.exceptions.RequestException,
+        oci.exceptions.ConnectTimeout,
     ) as e:
+        if preserve_boot_volume:
+            raise
         error = getattr(e, "cause", None) or e
-        if isinstance(error, oci.exceptions.MaximumWaitTimeExceeded):
-            log_terminate_timeout(node, error)
-        elif isinstance(error, oci.exceptions.ServiceError) and error.status == 404:
-            logger.info(f"Node {node.hostname} is already terminated: {error.code}")
-        else:
-            logger.error(f"Error terminating {node.hostname}: {error}")
+        logger.error(f"Error terminating {node.hostname}: {error}")
+        return termination_is_confirmed(node)
+    return True
 
-def run_terminate_no_wait(node):
-    cluster_type,cluster_ocid,instance_pool_ocid = get_instance_type(node)
+def run_terminate_no_wait(node, preserve_boot_volume=False) -> bool:
+    """Return whether node termination was triggered."""
+    operation_kwargs = {"preserve_boot_volume": True} if preserve_boot_volume else {}
     try:
-        if cluster_type == "SA" or cluster_type == "CC":
+        cluster_type,cluster_ocid,instance_pool_ocid = get_instance_type(node)
+        if preserve_boot_volume:
+            if cluster_type not in ("SA", "CC", "IPA", "CN"):
+                raise ValueError(f"Unsupported instance type {cluster_type} for {node.ocid}")
+            _log_boot_volume_preservation(node)
+            if cluster_type in ("IPA", "CN"):
+                _detach_instance_for_preservation(node, instance_pool_ocid)
+        if cluster_type in ("SA", "CC") or preserve_boot_volume:
             logger.info(f"Submitting termination request for node {node.hostname}, {node.oci_name}, {node.ip_address}, {node.serial}")
-            CLIENTS.compute_client.terminate_instance(node.ocid)
+            CLIENTS.compute_client.terminate_instance(node.ocid, **operation_kwargs)
         elif cluster_type == "IPA" or cluster_type == "CN":
             logger.info(f"Submitting detach request for node {node.hostname}, {node.oci_name}, {node.ip_address}, {node.serial}")
             instance_details = oci.core.models.DetachInstancePoolInstanceDetails(instance_id=node.ocid,is_auto_terminate=True,is_decrement_size=True)
             CLIENTS.compute_management_client.detach_instance_pool_instance(instance_pool_ocid,instance_details)
-    except oci.exceptions.ServiceError as e:
-        logger.error(f"Error: {e}")
+        else:
+            logger.error(f"Unsupported instance type for termination of {node.hostname}: {cluster_type}")
+            return False
+    except (oci.exceptions.ServiceError, oci.exceptions.RequestException, oci.exceptions.ConnectTimeout) as e:
+        if preserve_boot_volume:
+            raise
+        logger.error(f"Error submitting termination for {node.hostname}: {e}")
+        return termination_is_confirmed(node)
+    return True
 
 def run_reboot(node,soft):
     try:
@@ -424,16 +496,28 @@ def run_stop(node,soft):
         logger.error(f"Error: {e}")
 
 def run_tag(node):
-    instance = CLIENTS.compute_client.get_instance(instance_id=node.ocid).data
-    tags = instance.defined_tags
-    tags.update({'ComputeInstanceHostActions': { 'CustomerReportedHostStatus': 'unhealthy' }})
-    update_instance_details = oci.core.models.UpdateInstanceDetails(defined_tags=tags)
-    logger.info("Updating tags on instance: "+node.hostname+" with OCID:"+node.ocid)
+    """Return whether the unhealthy host-status tag was successfully applied."""
     try:
+        instance = CLIENTS.compute_client.get_instance(instance_id=node.ocid).data
+        tags = instance.defined_tags or {}
+        tags.setdefault('ComputeInstanceHostActions', {})['CustomerReportedHostStatus'] = 'unhealthy'
+        update_instance_details = oci.core.models.UpdateInstanceDetails(defined_tags=tags)
+        logger.info("Updating tags on instance: "+node.hostname+" with OCID:"+node.ocid)
         CLIENTS.compute_client_composite_operations.update_instance_and_wait_for_state(node.ocid, update_instance_details,wait_for_states=["RUNNING"])
-    except oci.exceptions.ServiceError as e:
-        logger.error("The tag does not exists or the controller doesn't have acces to the tag")
-        logger.error("Make sure the Tag namespace ComputeInstanceHostActions exists with the defined tag: CustomerReportedHostStatus")
+    except (
+        oci.exceptions.ServiceError,
+        oci.exceptions.CompositeOperationError,
+        oci.exceptions.MaximumWaitTimeExceeded,
+        oci.exceptions.RequestException,
+        oci.exceptions.ConnectTimeout,
+    ) as e:
+        logger.error(
+            f"Failed to apply ComputeInstanceHostActions.CustomerReportedHostStatus=unhealthy "
+            f"to {node.hostname}: {getattr(e, 'cause', None) or e}. Ensure the tag namespace/tag exists and the "
+            "controller has the required IAM permissions and tenancy whitelisting."
+        )
+        return False
+    return True
 
 def run_enable_instance_rdma_plugins(node):
     instance_rdma_plugins = ("Compute HPC RDMA Authentication", "Compute HPC RDMA Auto-Configuration")
@@ -457,7 +541,72 @@ def run_enable_instance_rdma_plugins(node):
     except oci.exceptions.ServiceError as e:
         logger.error(f"Error enabling RDMA plugins on {node.hostname}: {e}")
 
+def _get_resize_pool(cluster, compartment_ocid):
+    """Resolve managed resize targets independently of a seed's membership."""
+    for cluster_type, list_resources in (
+        ("CN", CLIENTS.compute_management_client.list_cluster_networks),
+        ("IPA", CLIENTS.compute_management_client.list_instance_pools),
+    ):
+        resources = oci.pagination.list_call_get_all_results(
+            list_resources, compartment_id=compartment_ocid, display_name=cluster
+        ).data
+        resources = [
+            resource for resource in resources
+            if resource.display_name == cluster and resource.lifecycle_state != "TERMINATED"
+        ]
+        if not resources:
+            continue
+        if len(resources) != 1:
+            logger.error("Multiple %s resources found with name %s; refusing to resize", cluster_type, cluster)
+            sys.exit(1)
+        resource = resources[0]
+        if resource.lifecycle_state != "RUNNING":
+            logger.error("Cluster %s is %s; retry when RUNNING", cluster, resource.lifecycle_state)
+            sys.exit(1)
+        pool_id = resource.id
+        if cluster_type == "CN":
+            if len(resource.instance_pools) != 1:
+                logger.error("Cluster network %s must have exactly one instance pool", resource.id)
+                sys.exit(1)
+            pool_id = resource.instance_pools[0].id
+        return cluster_type, resource.id, pool_id
+    return None
+
+
+def _get_resize_seed(nodes, cluster):
+    """Use OCI lifecycle state rather than trusting stale database records."""
+    for node in nodes:
+        if (not node.controller_name
+            or node.status in ("terminating", "terminated")
+            or node.controller_status in ("terminating", "terminated")):
+            continue
+        try:
+            instance = CLIENTS.compute_client.get_instance(node.ocid).data
+        except oci.exceptions.ServiceError as exc:
+            if exc.status != 404:
+                raise
+            logger.info("Skipping unavailable resize seed %s (%s)", node.hostname, node.ocid)
+            continue
+        if instance.lifecycle_state != "RUNNING":
+            logger.info("Skipping resize seed %s (%s): %s", node.hostname, node.ocid, instance.lifecycle_state)
+            continue
+        logger.info("Selected resize seed %s (%s) for cluster %s", node.hostname, node.ocid, cluster)
+        return node, instance
+    logger.error("No initialized RUNNING seed found for cluster %s; refusing to add nodes", cluster)
+    sys.exit(1)
+
+
 def run_add(nodes, count, names, cluster, compartment_ocid, memory_cluster_ocid=None):
+    resize_pool = None
+    if not memory_cluster_ocid and cluster is not None:
+        first_node = next(
+            (node for node in nodes if node.cluster_name and node.controller_name),
+            None,
+        )
+        # Keep the GPU memory-cluster path separate from cluster-network resizing.
+        if first_node is None or "GPU.GB" not in first_node.shape:
+            resize_pool = _get_resize_pool(cluster, compartment_ocid)
+
     if memory_cluster_ocid:
         memory_cluster_data = CLIENTS.compute_client.get_compute_gpu_memory_cluster(
             memory_cluster_ocid
@@ -465,34 +614,9 @@ def run_add(nodes, count, names, cluster, compartment_ocid, memory_cluster_ocid=
         cluster_type = "MC"
         cluster_ocid = memory_cluster_data.id
         cluster_name = memory_cluster_data.display_name
-    elif not nodes:
-        if cluster is None:
-            logger.error("The resize script cannot work for a cluster if there are no nodes in the cluster")
-            sys.exit(1)
-        else:
-            logger.debug("No nodes found, checking if there is a Cluster Network with that name")
-            clusters=CLIENTS.compute_management_client.list_cluster_networks(compartment_id=compartment_ocid,display_name=cluster,lifecycle_state="RUNNING").data
-            if not clusters:
-                instance_pools=CLIENTS.compute_management_client.list_instance_pools(compartment_id=compartment_ocid,display_name=cluster,lifecycle_state="RUNNING").data
-                if not instance_pools:
-                    logger.error("No cluster found with name: {}".format(cluster))
-                    sys.exit(1)
-                elif len(instance_pools) > 1:
-                    logger.error("Multiple clusters found with name: {}".format(cluster))
-                    sys.exit(1)
-                else:
-                    cluster_type="IPA"
-                    cluster_ocid=instance_pools[0].id
-                    instance_pool_ocid=instance_pools[0].id
-                    cluster_name=instance_pools[0].display_name
-            elif len(clusters) > 1:
-                logger.error("Multiple clusters found with name: {}".format(cluster))
-                sys.exit(1)
-            else:
-                cluster_type="CN"
-                cluster_ocid=clusters[0].id
-                instance_pool_ocid=clusters[0].instance_pools[0].id
-                cluster_name=clusters[0].display_name
+    elif resize_pool:
+        cluster_type, cluster_ocid, instance_pool_ocid = resize_pool
+        cluster_name = cluster
     else:
         for first_node in nodes:
             if first_node.cluster_name and first_node.controller_name:
@@ -516,10 +640,11 @@ def run_add(nodes, count, names, cluster, compartment_ocid, memory_cluster_ocid=
                     cluster_ocid=mc_id
                     cluster_name=memory_cluster_data.display_name
         else:
-            logger.debug(f"The first node name is {first_node.hostname}")
+            first_node, first_instance = _get_resize_seed(nodes, cluster)
             cluster_type,cluster_ocid,instance_pool_ocid = get_instance_type(first_node)
             cluster_name=first_node.cluster_name
             logger.debug(f"The detected type is {cluster_type} and the cluster name is {cluster_name}")
+    logger.info("Resolved resize target: type=%s cluster=%s ocid=%s", cluster_type, cluster_name, cluster_ocid)
     current_size = (
         memory_cluster_data.size
         if cluster_type == "MC"
@@ -533,7 +658,6 @@ def run_add(nodes, count, names, cluster, compartment_ocid, memory_cluster_ocid=
 
     if cluster_type == "CC" or cluster_type == "SA":
         logger.debug("The detected type is Compute cluster or Stand Alone node")
-        first_instance=CLIENTS.compute_client.get_instance(first_node.ocid).data
         logger.info(f"Launching {count} in the Cluster")
         for i in range(count):
             if cluster_type == "CC":
@@ -1074,7 +1198,7 @@ def getLaunchInstanceDetailsFromInstanceType(config, controller_hostname, cn_oci
     if mkplace:
         image_id = get_marketplace_image(marketplace_listing, target_compartment_id)
 
-    with open("/config/key/public", "r") as file:
+    with open("/config/etc/keys/public", "r") as file:
         public_key = file.read()
     with open("/config/bin/cloud-init.sh", "r") as file:
         cloud_init = base64.b64encode(file.read().encode()).decode()
@@ -1291,7 +1415,7 @@ def generate_instance_config(config, controller_hostname, cluster_name, memory_c
     if mkplace:
         image_id = get_marketplace_image(marketplace_listing, target_compartment_id)
 
-    with open("/config/key/public", "r") as file:
+    with open("/config/etc/keys/public", "r") as file:
         public_key = file.read()
     with open("/config/bin/cloud-init.sh", "r") as file:
         cloud_init = base64.b64encode(file.read().encode()).decode()
@@ -1962,13 +2086,14 @@ def update_instance_config(
 
     return new_config_id
 
-def generate_inventory(config,cluster_name):
+def generate_inventory(config,cluster_name,active_healthchecks=True):
 
     original_inventory="/config/playbooks/inventory"
     inventory_name=f"/config/playbooks/inventory_{cluster_name}"
     modifications={"cluster_name":cluster_name,
                 "shape":config.shape,
                 "rdma_enabled":config.rdma_enabled,
+                "active_healthchecks":str(active_healthchecks).lower(),
                 "queue":config.partition,
                 "permanent":str(config.permanent).lower(),
                 "instance_type": config.name,
@@ -2003,8 +2128,8 @@ def remove_inventory(cluster_name):
     else:
         logger.warning(f"Inventory {inventory_name} was not present.")
 
-def create_cluster(config, count, cluster_name, controller_hostname, names, gpu_memory_fabric=None, gpu_memory_cluster_name=None, targetsize=0, gpu_memory_fabrics=None, compute_hpc_island_id=None):
-    generate_inventory(config, cluster_name)
+def create_cluster(config, count, cluster_name, controller_hostname, names, gpu_memory_fabric=None, gpu_memory_cluster_name=None, targetsize=0, gpu_memory_fabrics=None, compute_hpc_island_id=None, active_healthchecks=True):
+    generate_inventory(config, cluster_name, active_healthchecks=active_healthchecks)
     if gpu_memory_fabrics is None and gpu_memory_fabric is not None:
         gpu_memory_fabrics = [{
             "ocid": gpu_memory_fabric,
@@ -2109,22 +2234,49 @@ def create_login_nodes(config, count, controller_hostname, cluster_name, names):
         CLIENTS.compute_client_composite_operations.launch_instance_and_wait_for_state(launch_instance_details,wait_for_states=["RUNNING"])
 
 def delete_cluster(cluster_name,nodes_list):
-    cluster_type,cluster_ocid,ipa_ocid = get_instance_type(nodes_list[0])
+    # A stale DB record can be first in nodes_list. Resolve the cluster from a
+    # remaining node when possible so that its parent resource is still deleted.
+    cluster_type, cluster_ocid, ipa_ocid = "SA", None, None
+    for node in nodes_list:
+        candidate_type, candidate_ocid, candidate_ipa_ocid = get_instance_type(node)
+        if candidate_type != "SA":
+            cluster_type = candidate_type
+            cluster_ocid = candidate_ocid
+            ipa_ocid = candidate_ipa_ocid
+            break
+    else:
+        logger.warning(
+            "No Cluster Network, Instance Pool, or Compute Cluster could be "
+            "resolved for cluster %s; deleting remaining standalone instances",
+            cluster_name,
+        )
     if cluster_type == "CN":
         CLIENTS.compute_management_client.terminate_cluster_network(cluster_ocid)
     elif cluster_type == "IPA":
         CLIENTS.compute_management_client.terminate_instance_pool(cluster_ocid)
     elif cluster_type == "CC" or cluster_type == "SA":
         for instance in nodes_list:
-            if hasattr(CLIENTS.compute_client_composite_operations, "terminate_instance_and_wait_for_work_request"):
-                CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_work_request(instance.ocid,work_request_states=["STATUS_SUCCEEDED", "SUCCEEDED"],waiter_kwargs={'max_wait_seconds': 600})
-            else:
-                CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_state(instance.ocid,wait_for_states=["TERMINATING", "TERMINATED"],waiter_kwargs={'max_wait_seconds':  600})
+            try:
+                if hasattr(CLIENTS.compute_client_composite_operations, "terminate_instance_and_wait_for_work_request"):
+                    CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_work_request(instance.ocid,work_request_states=["STATUS_SUCCEEDED", "SUCCEEDED"],waiter_kwargs={'max_wait_seconds': 600})
+                else:
+                    CLIENTS.compute_client_composite_operations.terminate_instance_and_wait_for_state(instance.ocid,wait_for_states=["TERMINATING", "TERMINATED"],waiter_kwargs={'max_wait_seconds':  600})
+            except (oci.exceptions.CompositeOperationError, oci.exceptions.ServiceError) as e:
+                error = getattr(e, "cause", None) or e
+                if not isinstance(error, oci.exceptions.ServiceError) or error.status != 404:
+                    raise
+                logger.info(f"Node {instance.hostname} is already terminated: {error.code}")
         instance_running=True
         while instance_running:
             instance_running=False
             for instance in nodes_list:
-                if CLIENTS.compute_client.get_instance(instance.ocid).data.lifecycle_state != "TERMINATED":
+                try:
+                    lifecycle_state = CLIENTS.compute_client.get_instance(instance.ocid).data.lifecycle_state
+                except oci.exceptions.ServiceError as e:
+                    if e.status == 404:
+                        continue
+                    raise
+                if lifecycle_state != "TERMINATED":
                     instance_running=True
                     time.sleep(30)
         if cluster_type == "CC":

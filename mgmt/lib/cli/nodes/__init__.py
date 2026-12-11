@@ -1,5 +1,5 @@
 import click
-from lib.cli.nodes.commands import add_dns_entry, boot_volume_swap, console_history, get, healthchecks, list_cmd, reboot, reconfigure, tag, tag_and_terminate, terminate
+from lib.cli.nodes.commands import add_dns_entry, boot_volume_swap, console_history, get, healthchecks, list_cmd, reboot, reconfigure, tag, tag_and_terminate, terminate, topology
 
 @click.group("nodes")
 def cmd():
@@ -7,6 +7,7 @@ def cmd():
     pass
 
 cmd.add_command(list_cmd.list_cmd)
+cmd.add_command(topology.topology)
 cmd.add_command(boot_volume_swap.boot_volume_swap)
 cmd.add_command(terminate.terminate)
 cmd.add_command(reboot.reboot)

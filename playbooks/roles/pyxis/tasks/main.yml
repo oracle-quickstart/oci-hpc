@@ -63,6 +63,8 @@
         repo: "{{ ansible_facts['oci_versions'].pyxis.url }}"
         dest: "{{ pyxis_build_path }}"
         version: "{{ ansible_facts['oci_versions'].pyxis.version }}"
+        depth: 1
+        single_branch: true
 
     - name: Build pyxis for RedHat targets once per architecture
       when: ansible_facts['os_family'] == 'RedHat'

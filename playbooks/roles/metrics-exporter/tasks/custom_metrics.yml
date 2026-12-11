@@ -50,6 +50,20 @@
     group: root
     mode: "0755"
 
-- name: Enable and Start Custom Metric Service
+- name: Restart custom metrics with the retired GPU probes removed
   become: true
-  ansible.builtin.service: name=customMetrics.service state=started enabled=yes
+  ansible.builtin.systemd:
+    name: customMetrics.service
+    state: restarted
+    daemon_reload: true
+    enabled: true
+
+- name: Remove retired CLI-generated GPU textfiles after stopping the old producer
+  become: true
+  ansible.builtin.file:
+    path: "/var/lib/node_exporter/textfile_collector/{{ item }}"
+    state: absent
+  loop:
+    - gpu_count_metric.prom
+    - gpu_ecc_error_check.prom
+    - gpu_row_remap_error_check.prom

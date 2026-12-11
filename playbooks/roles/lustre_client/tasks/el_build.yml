@@ -106,21 +106,6 @@
           fstype: none
           opts: bind
 
-    - name: Prepare and install dependencies in chroot environment for lustre-client on OL8
-      become: true
-      when: ansible_facts['distribution_major_version'] == '8'
-      ansible.builtin.shell: |
-        release=$(awk -F'"' '/^VERSION=/{print $2}' /etc/os-release | cut -d. -f1)
-        yum --releasever=/ --installroot={{ lustre_client_chroot_path }} \
-          --enablerepo ol${release}_codeready_builder,ol${release}_developer_EPEL,ol${release}_developer \
-          install -y \
-          bash git libtool patch pkgconfig libnl3-devel libblkid-devel \
-          libuuid-devel rpm-build kernel-rpm-macros kernel-abi-whitelists \
-          libmount libmount-devel libyaml-devel \
-          kernel-devel-$(uname -r) kernel-headers-$(uname -r) kernel-$(uname -r)
-      args:
-        executable: /bin/bash
-
     - name: Prepare and install dependencies in chroot environment for lustre-client on OL9
       become: true
       when: ansible_facts['distribution_major_version'] == '9'
@@ -143,6 +128,8 @@
         repo: "{{ lustre_client_repo }}"
         dest: "{{ lustre_client_chroot_path }}/lustre-client"
         version: "{{ lustre_client_version }}"
+        depth: 1
+        single_branch: true
 
     - name: Copy lustre-client patches into the chroot environment
       become: true

@@ -14,10 +14,6 @@ variable "ad" {
 variable "ssh_key" {
   type = string
 }
-variable "compute_node_ssh_key" {
-  type    = string
-  default = ""
-}
 variable "rdma_enabled" {
   default = true
   type    = bool
@@ -170,7 +166,7 @@ variable "slurm" {
   type    = bool
 }
 variable "slurm_version" {
-  default = "26.05.4-1.oci"
+  default = "26.11.0-1.oci"
   type    = string
 }
 variable "slurm_ha" {
@@ -322,17 +318,14 @@ variable "privilege_group_name" {
 
 
 variable "compute_image_marketplace_listing" {
-  default = "HPC_OL8"
-  type    = string
+  description = "Marketplace selector matching an entry in marketplace_version_id; required only for Marketplace images."
+  default     = ""
+  type        = string
 }
 variable "marketplace_version_id" {
-  type = map(string)
-  default = {
-    "HPC_OL8"        = "Oracle-Linux-8.10-2025.06.17-0-RHCK-OFED-24.10-1.1.4.0-2025.07.19-0"
-    "GPU_OL8_NV550"  = "Oracle-Linux-8.10-2025.06.17-0-RHCK-OFED-24.10-1.1.4.0-GPU-550-CUDA-12.4-2025.07.19-0"
-    "GPU_OL8_NV570"  = "Oracle-Linux-8.10-2025.06.17-0-RHCK-OFED-24.10-1.1.4.0-GPU-570-OPEN-CUDA-12.8-2025.07.18-0"
-    "GPU_OL8_AMD632" = "Oracle-Linux-8.10-2025.06.17-0-RHCK-OFED-24.10-1.1.4.0-AMD-ROCM-632-2025.07.20-0"
-  }
+  description = "Explicit Marketplace selector-to-version mapping. No image versions are supplied by default."
+  type        = map(string)
+  default     = {}
 }
 
 # To find the Appcatalog OCID, run
@@ -349,6 +342,17 @@ variable "marketplace_listing_id_GPU" {
 variable "shared_home" {
   default = "nfs"
   type    = string
+}
+variable "home_fss_id" {
+  description = "Existing FSS to mount directly at /home. Must be in the cluster Availability Domain. Leave empty to use the existing File Storage settings."
+  default     = ""
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = var.home_fss_id == "" || can(regex("^ocid1\\.filesystem\\..+$", var.home_fss_id))
+    error_message = "home_fss_id must be empty or a file system OCID."
+  }
 }
 variable "create_bucket" {
   default = false
@@ -386,9 +390,10 @@ variable "nfs_target_path" {
   default = "/fss"
   type    = string
 }
-variable "nfs_source_IP" {
-  default = ""
-  type    = string
+variable "nfs_source_host" {
+  description = "Hostname or IP address of the existing NFS server."
+  default     = ""
+  type        = string
 }
 variable "nfs_list_of_mount_target_IPs" {
   default = ""
@@ -451,7 +456,7 @@ variable "queue" {
 
 variable "controller_image_source" {
   type    = string
-  default = "Marketplace"
+  default = "Custom"
 
   validation {
     condition     = contains(["Marketplace", "Unlisted", "Custom", "URI"], var.controller_image_source)
@@ -466,7 +471,7 @@ variable "controller_username" {
 
 variable "compute_image_source" {
   type    = string
-  default = "Marketplace"
+  default = "Same as management nodes"
 
   validation {
     condition     = contains(["Marketplace", "Unlisted", "Custom", "URI", "Same as management nodes"], var.compute_image_source)
@@ -497,8 +502,9 @@ variable "redundancy" {
   type    = bool
 }
 variable "controller_image_marketplace_listing" {
-  default = "HPC_OL8"
-  type    = string
+  description = "Marketplace selector matching an entry in marketplace_version_id; required only for Marketplace images."
+  default     = ""
+  type        = string
 }
 variable "zone_name" {
   default = ""
@@ -555,54 +561,8 @@ variable "current_user_ocid" {
   type    = string
 }
 
-variable "use_existing_registry" {
-  default = false
-  type    = bool
-}
-
-variable "registry_id" {
-  default = ""
-  type    = string
-}
-
-variable "use_existing_auth_token" {
-  default = false
-  type    = bool
-}
-
-variable "auth_token" {
-  default = ""
-  type    = string
-}
-
 variable "home_region" {
   default = "us-ashburn-1"
-  type    = string
-}
-
-variable "is_gov_cloud" {
-  default = false
-  type    = bool
-}
-
-variable "use_OCI_generated_container" {
-  default = true
-  type    = bool
-}
-
-variable "OCI_generated_container_namespace" {
-  default = "hpc_limited_availability"
-  type    = string
-}
-
-variable "OCI_generated_container_name" {
-  default = "oci-hpc-stack"
-  type    = string
-}
-
-
-variable "container_version" {
-  default = "release-3.1.1"
   type    = string
 }
 
@@ -753,15 +713,46 @@ variable "prechecks" {
   default = true
   type    = bool
 }
-
-variable "login_to_ocir_using_default_domain" {
-  type        = bool
-  default     = true
-  description = "Using default domain to generate login user for OCIR."
+variable "functions_runtime_name" {
+  type        = string
+  description = "OCI Functions runtime for the write-node function."
+  default     = "python312.ol9"
 }
 
-variable "custom_domain_ocid_to_authenticate_to_ocir" {
+variable "download_function_archive" {
+  type        = bool
+  description = "Download the prebuilt function archive instead of building it locally."
+  default     = true
+}
+
+variable "function_archive_par_url" {
   type        = string
-  default     = null
-  description = "Using custom domain to generate login user for OCIR."
+  description = "Bucket-level read PAR base URL for the prebuilt function archive."
+  sensitive   = true
+  default     = "https://objectstorage.eu-frankfurt-1.oraclecloud.com/p/CxUOf0otllMR8UyVsUWiwYwzrdRnRlo34o6u3-v6ENydPnSKm2I6WDML_39XqCBC/n/hpctraininglab/b/stacks-artifacts/o/"
+}
+
+
+variable "function_archive_par2_url" {
+  type        = string
+  description = "Optional fallback bucket-level read PAR base URL serving the same prebuilt function archive."
+  sensitive   = true
+  default     = "https://objectstorage.eu-frankfurt-1.oraclecloud.com/p/uiJjbknIu5GoJQqG74bAxC9WPoXr-fIj4scASC2OIIR-v5dyh1PMFFYRfWtJkfDN/n/idxzjcdglx2s/b/stacks-artifacts/o/"
+}
+
+variable "function_archive_sha256" {
+  type        = string
+  description = "Expected SHA-256 checksum for the prebuilt function archive. Required when download_function_archive is true."
+  default     = "9ab74d57ac09cb8af84815f8fe8680a0c1dbe85405c1553c9a0fe92fcbeb06e3"
+}
+
+variable "function_shape" {
+  type        = string
+  description = "OCI Functions shape for the write-node function."
+  default     = "GENERIC_X86_ARM"
+
+  validation {
+    condition     = contains(["GENERIC_X86_ARM", "GENERIC_X86", "GENERIC_ARM"], var.function_shape)
+    error_message = "function_shape must be GENERIC_X86_ARM, GENERIC_X86, or GENERIC_ARM."
+  }
 }

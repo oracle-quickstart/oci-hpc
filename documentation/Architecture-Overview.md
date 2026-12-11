@@ -5,7 +5,7 @@ single application. Terraform provisions OCI resources, shell scripts bootstrap
 the hosts, Ansible configures the hosts, and Python components
 provide lifecycle automation and ongoing management.
 
-![Architecture](../images/architecture_diagram.png)
+![Architecture](images/architecture_diagram.png)
 
 ## Planes
 

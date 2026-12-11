@@ -23,6 +23,7 @@ Environment Variables:
 
 import os
 import time
+import random
 import socket
 import signal
 import sys
@@ -39,17 +40,28 @@ from prometheus_client import start_http_server, Gauge, Counter
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+def positive_interval(name, default):
+    value = int(os.getenv(name, default))
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive number of seconds")
+    return value
+
+
 # Configuration from environment
 CPU_ONLY_MODE = os.getenv("CPU_ONLY_MODE", "false").lower() == "true"
 SCONTROL_PATH = os.getenv("SCONTROL_PATH")
 METRICS_PORT = int(os.getenv("METRICS_PORT", "9800"))
-SCRAPE_INTERVAL = int(os.getenv("SCRAPE_INTERVAL", "15"))
-DB_WRITE_INTERVAL = int(os.getenv("SLURM_NVML_DB_INTERVAL", "60"))
+SCRAPE_INTERVAL = positive_interval("SCRAPE_INTERVAL", "15")
+DB_WRITE_INTERVAL = positive_interval("SLURM_NVML_DB_INTERVAL", "60")
+LISTPIDS_RETRY_SECONDS = float(os.getenv("LISTPIDS_RETRY_SECONDS", "1"))
 
 # Global state
 cluster_name = "none"
 hostname = socket.gethostname()
 db_adapter = None
+# Jobs already reported as undiscoverable through scontrol listpids.
+_pids_missing_warned = set()
 
 # Conditional NVML import
 NVML_AVAILABLE = False
@@ -70,14 +82,14 @@ logger.info(f"DB_WRITE_INTERVAL: {DB_WRITE_INTERVAL}s")
 
 try:
     from db_adapter_compute import get_adapter
-    db_adapter = get_adapter().connect()
+    db_adapter = get_adapter()
     logger.info("Database adapter initialized for utilization storage")
 except ImportError as e:
     logger.error(f"Could not import db_adapter_compute: {e}")
     logger.error("Database storage is required. Exiting.")
     sys.exit(1)
 except Exception as e:
-    logger.error(f"Could not connect to database: {e}")
+    logger.error(f"Could not configure database: {e}")
     logger.error("Database storage is required. Exiting.")
     sys.exit(1)
 
@@ -112,13 +124,28 @@ collection_duration_seconds = Gauge(
 
 db_writes_total = Counter(
     "nvml_db_writes_total",
-    "Total number of database write operations",
+    "Total number of utilization samples confirmed written to the database",
     ["cluster_name", "hostname"]
 )
 
+gpu_metric_errors_total = Counter(
+    "nvml_gpu_metric_errors_total",
+    "NVML could not report GPU utilization for a process",
+    ["cluster_name", "hostname"]
+)
+slurm_commands_total = Counter(
+    "nvml_slurm_commands_total",
+    "Slurm client commands invoked by the compute node exporter",
+    ["cluster_name", "hostname", "command"]
+)
+slurm_discovery_duration_seconds = Gauge(
+    "nvml_slurm_discovery_duration_seconds",
+    "Time spent resolving local jobs through squeue and scontrol",
+    ["cluster_name", "hostname"]
+)
 db_write_errors_total = Counter(
     "nvml_db_write_errors_total",
-    "Total number of database write errors",
+    "Total number of utilization samples not confirmed written to the database",
     ["cluster_name", "hostname"]
 )
 
@@ -163,12 +190,19 @@ def get_cluster_name():
     return cluster.strip() if cluster else "none"
 
 
+def record_slurm_command(command):
+    """Count a Slurm client invocation; fleet cost is nodes x commands."""
+    slurm_commands_total.labels(cluster_name=cluster_name, hostname=hostname,
+                                command=command).inc()
+
+
 def get_slurm_job_id_from_scontrol(pid):
     """Get SLURM job ID for a given PID using scontrol pidinfo."""
     try:
         if not SCONTROL_PATH:
             return "none"
 
+        record_slurm_command("pidinfo")
         result = subprocess.run(
             [SCONTROL_PATH, "pidinfo", str(pid)],
             capture_output=True,
@@ -187,12 +221,42 @@ def get_slurm_job_id_from_scontrol(pid):
         return "none"
 
 
+_cgroup_layout_warned = False
+
+
+def report_unmappable_cgroup_layout():
+    """Say once that this image's job cgroups carry no Slurm job identifier.
+
+    Some images nest the job cgroups under an opaque SLUID instead of
+    ``job_<id>``, and nothing on the node maps those directories to a Slurm job
+    without root-readable evidence. Returning silently would look like "no jobs
+    are running", so the fallback states that it cannot recover the job.
+    """
+    global _cgroup_layout_warned
+    if _cgroup_layout_warned:
+        return
+    scopes = sorted(path for path in glob.glob('/sys/fs/cgroup/system.slice/slurmstepd.scope/*')
+                    if os.path.isdir(path))
+    if not scopes:
+        return
+    _cgroup_layout_warned = True
+    logger.warning(
+        "cgroup job layout is not job_<id> (found: %s); cannot map PIDs to Slurm "
+        "jobs from cgroups, relying on scontrol listpids",
+        ', '.join(scopes[:3]))
+
+
 def get_slurm_job_pids_from_cgroups():
-    """Discover SLURM job PIDs from cgroup filesystem (v1 and v2)."""
+    """Discover SLURM job PIDs from cgroup filesystem (v1 and v2).
+
+    Every directory that matches a job is merged, so a job with several steps
+    contributes the processes of all of them. Used to fill gaps when the Slurm
+    commands omit a job rather than to replace them. Returns an empty mapping
+    when the layout carries no job identifier; see
+    report_unmappable_cgroup_layout() for the diagnostic.
+    """
     job_pids = {}
 
-    # Fallback only: prefer Slurm commands, but keep cgroups for edge cases where
-    # squeue/listpids is incomplete or briefly unavailable on the compute node.
     cgroup_patterns = [
         "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_*/",
         "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_*/step_*/",
@@ -209,31 +273,30 @@ def get_slurm_job_pids_from_cgroups():
             if not job_id_match:
                 continue
             job_id = job_id_match.group(1)
-
-            if job_id in job_pids:
-                continue
+            pids = job_pids.setdefault(job_id, set())
 
             for procs_file in ['cgroup.procs', 'tasks']:
                 procs_path = os.path.join(job_path, procs_file)
-                if os.path.exists(procs_path):
-                    try:
-                        with open(procs_path, 'r') as f:
-                            pids = []
-                            for line in f:
-                                pid_str = line.strip()
-                                if pid_str:
-                                    try:
-                                        pids.append(int(pid_str))
-                                    except ValueError:
-                                        continue
-                            if pids:
-                                job_pids[job_id] = pids
-                                logger.debug(f"Discovered {len(pids)} PIDs for job {job_id} from {job_path}")
-                                break
-                    except (IOError, PermissionError):
-                        pass
+                if not os.path.exists(procs_path):
+                    continue
+                try:
+                    with open(procs_path, 'r') as processes:
+                        found = {
+                            int(line) for line in processes
+                            if line.strip().isdigit()
+                        }
+                except (IOError, PermissionError):
+                    continue
+                if found:
+                    pids |= found
+                    logger.debug(
+                        f"Discovered {len(found)} PIDs for job {job_id} "
+                        f"from {job_path}")
+                    break
 
-    return job_pids
+    if not job_pids:
+        report_unmappable_cgroup_layout()
+    return {job_id: sorted(pids) for job_id, pids in job_pids.items() if pids}
 
 
 def get_slurm_jobs_from_squeue():
@@ -247,8 +310,9 @@ def get_slurm_jobs_from_squeue():
         else:
             squeue_path = "squeue"
 
+        record_slurm_command("squeue")
         result = subprocess.run(
-            [squeue_path, "-w", short_hostname, "-h", "-o", "%A"],
+            [squeue_path, "-w", short_hostname, "-h", "--array", "-o", "%A"],
             capture_output=True,
             text=True,
             check=True,
@@ -259,14 +323,26 @@ def get_slurm_jobs_from_squeue():
         logger.debug(f"squeue reported {len(job_ids)} jobs on {short_hostname}")
 
         for job_id in job_ids:
-            pids = get_pids_for_job(job_id)
-            if pids:
-                job_pids[job_id] = pids
-            else:
-                logger.debug(f"No PIDs found for job {job_id} from scontrol listpids")
+            job_pids[job_id] = get_pids_for_job(job_id)
 
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
-        pass
+        return job_pids
+
+    # listpids reports nothing while a step is still starting, or when the command
+    # times out. One retry after a short pause recovers most of those tasks.
+    missing = [job_id for job_id, pids in job_pids.items() if not pids]
+    if missing:
+        time.sleep(LISTPIDS_RETRY_SECONDS)
+        for job_id in missing:
+            job_pids[job_id] = get_pids_for_job(job_id)
+            if job_pids[job_id]:
+                logger.debug(f"scontrol listpids found PIDs for job {job_id} on retry")
+            elif job_id in _pids_missing_warned:
+                logger.debug(f"scontrol listpids still reports no PIDs for job {job_id}")
+            else:
+                _pids_missing_warned.add(job_id)
+                logger.warning(f"scontrol listpids reports no PIDs for job {job_id}")
+    _pids_missing_warned.intersection_update(job_pids)
 
     return job_pids
 
@@ -279,6 +355,7 @@ def get_pids_for_job(job_id):
         return pids
 
     try:
+        record_slurm_command("listpids")
         result = subprocess.run(
             [SCONTROL_PATH, "listpids", str(job_id)],
             capture_output=True,
@@ -305,11 +382,32 @@ def get_pids_for_job(job_id):
 
 def discover_job_pids():
     """Discover all SLURM job PIDs on this node."""
+    started = time.monotonic()
+    try:
+        return _discover_job_pids()
+    finally:
+        slurm_discovery_duration_seconds.labels(
+            cluster_name=cluster_name, hostname=hostname).set(time.monotonic() - started)
+
+
+def _discover_job_pids():
     job_pids = get_slurm_jobs_from_squeue()
 
     if not job_pids:
-        logger.debug("No job PIDs found via squeue/listpids; trying cgroup fallback")
+        # The Slurm lookup produced nothing at all; use the cgroup tree instead.
         job_pids = get_slurm_job_pids_from_cgroups()
+    else:
+        missing = [job_id for job_id, pids in job_pids.items() if not pids]
+        if missing:
+            # Slurm can omit one job while others resolve. Fill those gaps from the
+            # cgroup tree, which still lists every step of every local job.
+            from_cgroups = get_slurm_job_pids_from_cgroups()
+            recovered = [job_id for job_id in missing if from_cgroups.get(job_id)]
+            for job_id in recovered:
+                job_pids[job_id] = from_cgroups[job_id]
+            job_pids = {job_id: pids for job_id, pids in job_pids.items() if pids}
+            logger.debug(
+                f"Recovered {len(recovered)} of {len(missing)} jobs missing from scontrol listpids")
 
     logger.debug(f"Discovered {len(job_pids)} SLURM jobs with local PIDs")
     return job_pids
@@ -325,51 +423,88 @@ GPU_VENDOR_INTEL = 3
 TOTAL_MEMORY = psutil.virtual_memory().total
 CPU_COUNT = psutil.cpu_count()
 
-# Track previous CPU times for rate calculation: {job_id: (cpu_seconds, timestamp)}
+# Track previous cgroup counters for rate calculation.
 _prev_cpu_times = {}
+# Jobs already reported as having no readable CPU cgroup counter.
+_cpu_counter_warned = set()
 
 
-def get_job_cpu_percent(job_id, current_cpu_seconds):
-    """Calculate CPU utilization percentage based on delta from previous sample.
+def get_job_cpu_counter(job_id, pids):
+    """Read the cumulative CPU counter from the job's cgroup (v1 or v2)."""
+    paths = []
+    for pid in pids:
+        try:
+            with open(f'/proc/{pid}/cgroup', 'r') as f:
+                for line in f:
+                    hierarchy, controllers, cgroup = line.strip().split(':', 2)
+                    parts = cgroup.strip('/').split('/')
+                    if hierarchy == '0' and not controllers and 'slurmstepd.scope' in parts:
+                        index = parts.index('slurmstepd.scope')
+                        if len(parts) > index + 1:
+                            paths.append(os.path.join('/sys/fs/cgroup', *parts[:index + 2], 'cpu.stat'))
+        except (OSError, ValueError):
+            continue
+    patterns = [
+        f"/sys/fs/cgroup/system.slice/slurmstepd.scope/job_{job_id}/cpu.stat",
+        f"/sys/fs/cgroup/cpuacct/slurm/uid_*/job_{job_id}/cpuacct.usage",
+        f"/sys/fs/cgroup/cpu,cpuacct/slurm/uid_*/job_{job_id}/cpuacct.usage",
+    ]
+    for pattern in patterns:
+        paths.extend(glob.glob(pattern))
+    for path in dict.fromkeys(paths):
+        try:
+            stat = os.stat(os.path.dirname(path))
+            with open(path, 'r') as f:
+                if path.endswith('cpu.stat'):
+                    values = dict(line.split() for line in f if line.strip())
+                    seconds = int(values['usage_usec']) / 1_000_000
+                else:
+                    seconds = int(f.read().strip()) / 1_000_000_000
+            return (stat.st_dev, stat.st_ino), seconds
+        except (OSError, ValueError, KeyError):
+            logger.debug("Could not read job CPU counter from %s", path)
+    return None
+
+
+def get_job_cpu_percent(job_id, pids):
+    """Calculate CPU utilization from the cumulative job cgroup counter.
 
     Returns CPU% where 100% = 1 full CPU core utilized.
     Multi-core jobs can exceed 100% (e.g., 400% = 4 cores fully utilized).
     """
-    global _prev_cpu_times
+    counter = get_job_cpu_counter(job_id, pids)
+    if counter is None:
+        _prev_cpu_times.pop(job_id, None)
+        if job_id in _cpu_counter_warned:
+            logger.debug("Still no readable CPU cgroup counter for job %s", job_id)
+        else:
+            _cpu_counter_warned.add(job_id)
+            logger.warning("No readable CPU cgroup counter for job %s; cpu_util stays empty", job_id)
+        return None
+    _cpu_counter_warned.discard(job_id)
 
-    current_time = time.time()
-    cpu_percent = 0.0
-
-    if job_id in _prev_cpu_times:
-        prev_cpu, prev_time = _prev_cpu_times[job_id]
-        time_delta = current_time - prev_time
-
-        if time_delta > 0:
-            cpu_delta = current_cpu_seconds - prev_cpu
-            # CPU% = (cpu_seconds_used / elapsed_time) * 100
-            cpu_percent = (cpu_delta / time_delta) * 100
-
-    # Store current values for next calculation
-    _prev_cpu_times[job_id] = (current_cpu_seconds, current_time)
-
-    return round(cpu_percent, 1)
+    identity, current_cpu_seconds = counter
+    current_time = time.monotonic()
+    previous = _prev_cpu_times.get(job_id)
+    _prev_cpu_times[job_id] = (identity, current_cpu_seconds, current_time)
+    if previous is None:
+        return None
+    prev_identity, prev_cpu, prev_time = previous
+    elapsed = current_time - prev_time
+    if identity != prev_identity or current_cpu_seconds < prev_cpu or elapsed <= 0:
+        return None
+    return round((current_cpu_seconds - prev_cpu) / elapsed * 100, 1)
 
 
 def get_memory_percent(mem_bytes):
-    """Calculate memory utilization as percentage of total system memory."""
+    """Calculate memory utilization as percentage of total system memory.
+
+    Three decimals, because one is below the noise floor on multi-TB nodes: a
+    1 GB job on a 2 TB node is 0.05% and would otherwise round to zero.
+    """
     if TOTAL_MEMORY > 0:
-        return round((mem_bytes / TOTAL_MEMORY) * 100, 1)
+        return round((mem_bytes / TOTAL_MEMORY) * 100, 3)
     return 0.0
-
-
-def get_process_cpu_seconds(pid):
-    """Get cumulative CPU seconds for a process."""
-    try:
-        proc = psutil.Process(pid)
-        cpu_times = proc.cpu_times()
-        return cpu_times.user + cpu_times.system
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        return 0
 
 
 def get_process_memory_bytes(pid):
@@ -387,61 +522,74 @@ def cleanup_stale_jobs(active_job_ids):
     stale_jobs = set(_prev_cpu_times.keys()) - set(active_job_ids)
     for job_id in stale_jobs:
         del _prev_cpu_times[job_id]
+    _cpu_counter_warned.intersection_update(active_job_ids)
     if stale_jobs:
         logger.debug(f"Cleaned up {len(stale_jobs)} stale job entries")
 
 
-def get_gpu_metrics(handle, pid):
-    """Get GPU metrics for a process. Returns (gpu_util, gpu_mem_util)."""
-    gpu_util = 0
-    gpu_mem_util = 0
+def highest_reading(*values):
+    """Highest measured value, ignoring readings NVML could not provide."""
+    measured = [value for value in values if value is not None]
+    return max(measured) if measured else None
 
+
+def get_gpu_metrics(handle, pid):
+    """Get GPU metrics for a process. Returns (gpu_util, gpu_mem_util).
+
+    Returns (None, None) when NVML cannot answer, so an unavailable measurement
+    is stored as empty instead of being reported as an idle GPU.
+    """
     try:
         stats = pynvml.nvmlDeviceGetAccountingStats(handle, pid)
         meminfo = pynvml.nvmlDeviceGetMemoryInfo(handle)
-
         gpu_mem_util = max(
             round((stats.maxMemoryUsage / meminfo.total) * 100),
             stats.memoryUtilization
         )
-        gpu_util = stats.gpuUtilization
-    except pynvml.NVMLError:
-        pass
+        return stats.gpuUtilization, gpu_mem_util
+    except pynvml.NVMLError as error:
+        gpu_metric_errors_total.labels(cluster_name=cluster_name, hostname=hostname).inc()
+        logger.debug(f"NVML GPU metrics unavailable for pid {pid}: {error}")
+        return None, None
 
-    return gpu_util, gpu_mem_util
 
+def collect_utilization_sample(samples, job_id, gpu_idx, gpu_percent, gpu_mem_percent,
+                               cpu_percent, mem_bytes, mem_percent, gpu_vendor, timestamp=None):
+    """Keep this collection's rows in memory until hardware discovery completes.
 
-def write_utilization_to_db(job_id, gpu_idx, gpu_percent, gpu_mem_percent, cpu_percent, mem_bytes, mem_percent, gpu_vendor):
-    """Write utilization metrics to database.
-
-    Args:
-        job_id: Slurm job ID
-        gpu_idx: GPU index (-1 for CPU-only)
-        gpu_percent: GPU utilization 0-100%
-        gpu_mem_percent: GPU memory utilization 0-100%
-        cpu_percent: CPU utilization % (can exceed 100% for multi-core)
-        mem_bytes: Memory consumption in bytes
-        mem_percent: Memory utilization as % of system memory (0-100%)
-        gpu_vendor: GPU vendor code (0=CPU-only, 1=NVIDIA, 2=AMD, 3=Intel)
+    One collection is one observation, so every row it emits shares a timestamp.
     """
-    if job_id == "none" or not db_adapter:
+    if job_id == "none":
         return
+    observed_at = timestamp if timestamp is not None else datetime.now()
+    samples.append((job_id, observed_at.isoformat(), hostname, gpu_idx, gpu_vendor,
+                    gpu_percent, gpu_mem_percent, cpu_percent, mem_bytes, mem_percent))
 
+
+def flush_utilization_samples(samples):
+    """Write at most 500 rows per statement, reusing one connection for the cycle."""
+    written = 0
+    batch_size = 500
     try:
-        timestamp = datetime.now().isoformat()
-        db_adapter.execute("""
-            INSERT INTO job_utilization
-            (job_id, timestamp, hostname, gpu_index, gpu_vendor, gpu_util, gpu_mem_util, cpu_util, mem_util_bytes, mem_util_percent)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """, (job_id, timestamp, hostname, gpu_idx, gpu_vendor, gpu_percent, gpu_mem_percent, cpu_percent, mem_bytes, mem_percent))
-        db_writes_total.labels(cluster_name=cluster_name, hostname=hostname).inc()
+        for offset in range(0, len(samples), batch_size):
+            batch = samples[offset:offset + batch_size]
+            db_adapter.executemany("""
+                INSERT INTO job_utilization
+                (job_id, timestamp, hostname, gpu_index, gpu_vendor, gpu_util, gpu_mem_util, cpu_util, mem_util_bytes, mem_util_percent)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """, batch).close()
+            written += len(batch)
+            db_writes_total.labels(cluster_name=cluster_name, hostname=hostname).inc(len(batch))
+        return True
     except Exception as e:
-        logger.debug(f"Failed to write utilization to database: {e}")
-        db_write_errors_total.labels(cluster_name=cluster_name, hostname=hostname).inc()
+        logger.warning(f"Database batch failed; unconfirmed samples discarded until next collection: {e}")
+        db_write_errors_total.labels(cluster_name=cluster_name, hostname=hostname).inc(len(samples) - written)
+        return False
 
 
-def export_metrics_gpu():
+def export_metrics_gpu(samples):
     """Export metrics for NVIDIA GPU nodes."""
+    observed_at = datetime.now()
     try:
         device_count = pynvml.nvmlDeviceGetCount()
     except pynvml.NVMLError as e:
@@ -451,11 +599,11 @@ def export_metrics_gpu():
     # Track metrics per job
     # Structure: {job_id: {
     #   'gpus': {gpu_idx: (gpu_util, gpu_mem_util)},
-    #   'pids_seen': set(),
-    #   'cpu_seconds': 0,
-    #   'mem_bytes': 0
+    #   'pids_seen': set()
     # }}
     job_metrics = {}
+    # A process using several devices is one Slurm lookup, not one per device.
+    job_ids_by_pid = {}
 
     for gpu_idx in range(device_count):
         try:
@@ -468,73 +616,67 @@ def export_metrics_gpu():
 
         for proc_info in processes:
             pid = proc_info.pid
-            job_id = get_slurm_job_id_from_scontrol(pid)
+            if pid not in job_ids_by_pid:
+                job_ids_by_pid[pid] = get_slurm_job_id_from_scontrol(pid)
+            job_id = job_ids_by_pid[pid]
             if job_id == "none":
                 logger.debug(f"PID {pid} is not associated with a Slurm job")
                 continue
 
-            # Get GPU metrics
             gpu_util, gpu_mem_util = get_gpu_metrics(handle, pid)
 
-            # Initialize job entry if needed
             if job_id not in job_metrics:
                 job_metrics[job_id] = {
                     'gpus': {},
-                    'pids_seen': set(),
-                    'cpu_seconds': 0,
-                    'mem_bytes': 0
+                    'pids_seen': set()
                 }
 
-            # Store GPU metrics (one entry per GPU)
-            if gpu_idx not in job_metrics[job_id]['gpus']:
-                job_metrics[job_id]['gpus'][gpu_idx] = (gpu_util, gpu_mem_util)
-            else:
-                prev = job_metrics[job_id]['gpus'][gpu_idx]
-                job_metrics[job_id]['gpus'][gpu_idx] = (
-                    max(prev[0], gpu_util),
-                    max(prev[1], gpu_mem_util)
-                )
+            previous_reading = job_metrics[job_id]['gpus'].get(gpu_idx)
+            job_metrics[job_id]['gpus'][gpu_idx] = (
+                highest_reading(
+                    previous_reading[0] if previous_reading else None,
+                    gpu_util),
+                highest_reading(
+                    previous_reading[1] if previous_reading else None,
+                    gpu_mem_util),
+            )
 
-            # Count CPU/memory ONCE per PID (deduplicate across GPUs)
-            if pid not in job_metrics[job_id]['pids_seen']:
-                job_metrics[job_id]['pids_seen'].add(pid)
-                job_metrics[job_id]['cpu_seconds'] += get_process_cpu_seconds(pid)
-                job_metrics[job_id]['mem_bytes'] += get_process_memory_bytes(pid)
+            job_metrics[job_id]['pids_seen'].add(pid)
 
+    job_pids = discover_job_pids()
     for job_id, data in job_metrics.items():
-        cpu_percent = get_job_cpu_percent(job_id, data['cpu_seconds'])
-        total_mem_bytes = data['mem_bytes']
+        pids = data['pids_seen'] | set(job_pids.get(job_id, []))
+        total_mem_bytes = sum(get_process_memory_bytes(pid) for pid in pids)
+        cpu_percent = get_job_cpu_percent(job_id, pids)
         mem_percent = get_memory_percent(total_mem_bytes)
 
         for gpu_idx, (gpu_util, gpu_mem_util) in data['gpus'].items():
-            write_utilization_to_db(
-                job_id, gpu_idx, gpu_util, gpu_mem_util,
-                cpu_percent, total_mem_bytes, mem_percent, GPU_VENDOR_NVIDIA
+            collect_utilization_sample(
+                samples, job_id, gpu_idx, gpu_util, gpu_mem_util,
+                cpu_percent, total_mem_bytes, mem_percent, GPU_VENDOR_NVIDIA, observed_at
             )
 
-    job_pids = discover_job_pids()
     for job_id, pids in job_pids.items():
         if job_id in job_metrics:
             continue
 
-        total_cpu_seconds = 0
         total_mem_bytes = 0
         for pid in pids:
-            total_cpu_seconds += get_process_cpu_seconds(pid)
             total_mem_bytes += get_process_memory_bytes(pid)
 
-        cpu_percent = get_job_cpu_percent(job_id, total_cpu_seconds)
+        cpu_percent = get_job_cpu_percent(job_id, pids)
         mem_percent = get_memory_percent(total_mem_bytes)
-        write_utilization_to_db(
-            job_id, -1, 0, 0,
-            cpu_percent, total_mem_bytes, mem_percent, GPU_VENDOR_CPU_ONLY
+        collect_utilization_sample(
+            samples, job_id, -1, 0, 0,
+            cpu_percent, total_mem_bytes, mem_percent, GPU_VENDOR_CPU_ONLY, observed_at
         )
 
     cleanup_stale_jobs(set(job_metrics.keys()) | set(job_pids.keys()))
 
 
-def export_metrics_cpu_only():
+def export_metrics_cpu_only(samples):
     """Export CPU/memory metrics for AMD/CPU-only nodes."""
+    observed_at = datetime.now()
     job_pids = discover_job_pids()
 
     if not job_pids:
@@ -547,34 +689,46 @@ def export_metrics_cpu_only():
 
     for job_id, pids in job_pids.items():
         # Aggregate metrics across all PIDs for this job
-        total_cpu_seconds = 0
         total_mem_bytes = 0
         for pid in pids:
-            total_cpu_seconds += get_process_cpu_seconds(pid)
             total_mem_bytes += get_process_memory_bytes(pid)
 
         # Calculate percentages
-        cpu_percent = get_job_cpu_percent(job_id, total_cpu_seconds)
+        cpu_percent = get_job_cpu_percent(job_id, pids)
         mem_percent = get_memory_percent(total_mem_bytes)
 
         # Write one row per job (gpu_idx=-1 for CPU-only)
-        write_utilization_to_db(job_id, -1, 0, 0, cpu_percent, total_mem_bytes, mem_percent, GPU_VENDOR_CPU_ONLY)
+        collect_utilization_sample(samples, job_id, -1, 0, 0, cpu_percent, total_mem_bytes,
+                                   mem_percent, GPU_VENDOR_CPU_ONLY, observed_at)
 
     # Cleanup tracking for jobs no longer running
     cleanup_stale_jobs(job_pids.keys())
 
 
 def export_metrics():
-    """Main metrics export function."""
-    start_time = time.time()
+    """Collect locally, then briefly connect to write the collection in batches."""
+    samples = []
+    start_time = time.monotonic()
+    try:
+        if CPU_ONLY_MODE:
+            export_metrics_cpu_only(samples)
+        else:
+            export_metrics_gpu(samples)
+        return flush_utilization_samples(samples)
+    finally:
+        samples.clear()
+        db_adapter.close()
+        duration = time.monotonic() - start_time
+        collection_duration_seconds.labels(cluster_name=cluster_name, hostname=hostname).set(duration)
 
-    if CPU_ONLY_MODE:
-        export_metrics_cpu_only()
+
+def next_collection_time(initial=False):
+    """Spread starts across the full interval and jitter every later collection."""
+    if initial:
+        delay = random.uniform(0, DB_WRITE_INTERVAL)
     else:
-        export_metrics_gpu()
-
-    duration = time.time() - start_time
-    collection_duration_seconds.labels(cluster_name=cluster_name, hostname=hostname).set(duration)
+        delay = DB_WRITE_INTERVAL + random.uniform(0, DB_WRITE_INTERVAL * 0.1)
+    return time.monotonic() + delay
 
 
 if __name__ == '__main__':
@@ -597,21 +751,21 @@ if __name__ == '__main__':
             logger.info("Falling back to CPU_ONLY_MODE")
             CPU_ONLY_MODE = True
 
-    last_db_write = 0
+    # The endpoint is already available while waiting for this node's first write.
+    next_db_write = next_collection_time(initial=True)
 
     try:
         while True:
-            try:
-                current_time = time.time()
-                if current_time - last_db_write >= DB_WRITE_INTERVAL:
-                    export_metrics()
-                    last_db_write = current_time
-                    logger.debug("Wrote utilization samples to database")
-
-            except Exception as e:
-                logger.error(f"Error exporting metrics: {e}")
-
-            time.sleep(SCRAPE_INTERVAL)
+            if time.monotonic() >= next_db_write:
+                try:
+                    if export_metrics():
+                        logger.debug("Wrote utilization samples to database")
+                except Exception as e:
+                    logger.error(f"Error exporting metrics: {e}")
+                finally:
+                    # Schedule after success or failure; never retry in a tight loop.
+                    next_db_write = next_collection_time()
+            time.sleep(min(SCRAPE_INTERVAL, max(0, next_db_write - time.monotonic())))
     except Exception as e:
         logger.error(f"Fatal error: {e}")
         signal_handler(None, None)

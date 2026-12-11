@@ -48,8 +48,8 @@
         name: nfs-client
       vars:
         local_path: "/home"
-        export_host: "{{ nfs_source_IP }}"
-        export_path: "{% if create_fss == 'new' %}/home{% else %}{{ nfs_source_path }}/home{% endif %}"
+        export_host: "{{ home_source_host }}"
+        export_path: "{{ home_source_path }}"
         options: ""
         lock: "none"
         nfs_client_marker: "{{ fss_home_marker_path }}"
@@ -58,7 +58,7 @@
         name: nfs-client
       vars:
         local_path: "{{ nfs_target_path }}"
-        export_host: "{{ nfs_source_IP }}"
+        export_host: "{{ nfs_source_host }}"
         export_path: "{{ nfs_source_path }} "
         options: "{{ nfs_options }}"
         lock: "none"

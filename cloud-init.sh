@@ -73,6 +73,9 @@ function bootstrap_files_ready {
         /config/bin/common.sh \
         /config/bin/setup_environment.sh \
         /config/bin/setup_os_packages.sh \
+        /config/bin/setup_uv.sh \
+        /config/bin/setup_python.sh \
+        /config/version.json \
         /config/bin/setup_python_packages.sh \
         /config/bin/setup_ansible.sh \
         /config/bin/setup_run_ansible.sh; do

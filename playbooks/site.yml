@@ -39,21 +39,21 @@
 - hosts: controller
   become: true
   vars:
-    tmp_home: "/tmp/home_tmp/"
-    remote_path: "{% if create_fss == 'new' %}/home{% else %}{{ nfs_source_path }}{% endif %}"
+    tmp_home: "/tmp/home_tmp"
+    remote_path: "{{ nfs_source_path if fss_home_subdirectory else home_source_path }}"
   tasks:
     - ansible.builtin.include_role:
         name: nfs-client
       vars:
         local_path: "{{ tmp_home }}"
-        export_host: "{{ nfs_source_IP }}"
+        export_host: "{{ home_source_host }}"
         export_path: "{{ remote_path }}"
         options: ""
         lock: "none"
-      when: add_nfs | bool and shared_home == "fss"
+      when: shared_home == "fss"
     - ansible.builtin.include_role:
         name: fss-home
-      when: add_nfs | bool and shared_home == "fss"
+      when: shared_home == "fss"
 
 - hosts: controller, slurm_backup
   become: true
@@ -62,11 +62,11 @@
         name: nfs-client
       vars:
         local_path: "/home"
-        export_host: "{{ nfs_source_IP }}"
-        export_path: "{% if create_fss == 'new' %}/home{% else %}{{ nfs_source_path }}/home{% endif %}"
+        export_host: "{{ home_source_host }}"
+        export_path: "{{ home_source_path }}"
         options: ""
         lock: "none"
-      when: add_nfs | bool and shared_home == "fss"
+      when: shared_home == "fss"
     - ansible.builtin.include_role:
         name: passwords
 
@@ -96,7 +96,7 @@
         name: nfs-client
       vars:
         local_path: "{{ nfs_target_path }}"
-        export_host: "{{ nfs_source_IP }}"
+        export_host: "{{ nfs_source_host }}"
         export_path: "{{ nfs_source_path }} "
         options: "{{ nfs_options }}"
         lock: "none"
@@ -173,6 +173,9 @@
         name: mgmt
       vars:
         mgmt_start_timer_service: false
+    - name: Install lifecycle query and optional exporter assets
+      ansible.builtin.include_role:
+        name: node_lifecycle
 
 - hosts: controller, slurm_backup
   vars:

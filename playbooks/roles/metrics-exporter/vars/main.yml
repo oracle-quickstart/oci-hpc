@@ -4,15 +4,45 @@ gpu_ports: 9400
 prometheus_user: prometheus
 metrics_exporter_target_architectures: "{{ hostvars['localhost'].cluster_target_architectures | default([ansible_facts['architecture']]) }}"
 
-go_install_dir: "/usr/local"
-go_path: "/usr/local/go/bin"
-dcgm_service_path: "/etc/systemd/system/dcgm-exporter.service"
-dcgm_release_cache_path: "{{ thirdparty_root_path }}/noarch/metrics-exporter/dcgm-exporter-releases.txt"
-dcgm_tarball_path: "{{ metrics_exporter_shared_path }}/dcgm-exporter/dcgm-exporter.tar.gz"
-dcgm_build_path: >-
-  {{ metrics_exporter_shared_path }}/dcgm-exporter/{{
-  ansible_facts['distribution'] }}_{{
-  ansible_facts['distribution_version'] }}
+dcgm_exporter_service_path: "/etc/systemd/system/dcgm-exporter.service"
+dcgm_exporter_binary_path: /usr/bin/dcgm-exporter
+dcgm_exporter_release_index_cache_path: "{{ ansible_facts['oci_versions'].metrics_exporter.dcgm_exporter.cache }}-{{ dcgm_version }}.json"
+dcgm_exporter_source_tarball_path: "{{ metrics_exporter_shared_path }}/dcgm-exporter/{{ dcgm_exporter_release_tag }}.tar.gz"
+dcgm_exporter_expected_pair: >-
+  {{ dcgm_exporter_release_tag
+     if dcgm_exporter_release_tag is match(dcgm_exporter_paired_tag_pattern)
+     else dcgm_version ~ '-' ~ dcgm_exporter_release_tag }}
+dcgm_exporter_version_pattern: >-
+  {{ '(?:(?<![0-9A-Za-z.-])'
+     ~ (dcgm_exporter_expected_pair | regex_escape)
+     ~ '(?![0-9A-Za-z.-])|^DCGM Exporter version '
+     ~ (dcgm_exporter_release_tag | regex_escape)
+     ~ '$)' }}
+dcgm_exporter_paired_tag_pattern: "^{{ dcgm_version | regex_escape }}-[0-9]+\\.[0-9]+\\.[0-9]+$"
+dcgm_exporter_installed_pair_pattern: "(?<![0-9A-Za-z.-]){{ dcgm_version | regex_escape }}-[0-9]+\\.[0-9]+\\.[0-9]+(?![0-9A-Za-z.-])"
+dcgm_exporter_any_pair_pattern: "(?<![0-9A-Za-z.-])[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+\\.[0-9]+\\.[0-9]+(?![0-9A-Za-z.-])"
+dcgm_exporter_tested_dcgm_pattern: "(^|\\n)Tested component versions: DCGM {{ dcgm_version | regex_escape }}(,|\\s|$)"
+dcgm_exporter_cache_dir: >-
+  {{ metrics_exporter_shared_path ~ '/dcgm-exporter/' ~
+     ansible_facts['distribution'] ~ '_' ~
+     ansible_facts['distribution_version'] ~ '_' ~ dcgm_version ~ '_' ~ dcgm_exporter_release_tag }}
+dcgm_exporter_cached_binary_path: "{{ dcgm_exporter_cache_dir }}/dcgm-exporter"
+dcgm_exporter_package_repo: >-
+  {{ ('ubuntu' ~ ansible_facts['distribution_version'] | replace('.', ''))
+     if ansible_facts['distribution'] == 'Ubuntu'
+     else ('rhel' ~ ansible_facts['distribution_major_version']) }}
+dcgm_exporter_package_arch: "{{ 'x86_64' if ansible_facts['architecture'] == 'x86_64' else 'sbsa' }}"
+dcgm_exporter_package_filename: >-
+  {{ 'datacenter-gpu-manager-exporter_' ~ dcgm_exporter_package_version ~ '_'
+     ~ ('amd64' if ansible_facts['architecture'] == 'x86_64' else 'arm64') ~ '.deb'
+     if ansible_facts['distribution'] == 'Ubuntu'
+     else 'datacenter-gpu-manager-exporter-' ~ dcgm_exporter_package_version ~ '.'
+          ~ ('x86_64' if ansible_facts['architecture'] == 'x86_64' else 'aarch64') ~ '.rpm' }}
+dcgm_exporter_package_url: >-
+  {{ 'https://developer.download.nvidia.com/compute/cuda/repos/' ~
+     dcgm_exporter_package_repo ~ '/' ~ dcgm_exporter_package_arch ~ '/' ~
+     dcgm_exporter_package_filename }}
+dcgm_exporter_package_cache_path: "{{ dcgm_exporter_cache_dir }}/packages/{{ dcgm_exporter_package_filename }}"
 nccl_inspector_cache_dir: "{{ thirdparty_arch_path }}/nccl-inspector"
 nccl_inspector_artifact_path: >-
   {{ nccl_inspector_cache_dir }}/{{ ansible_facts['distribution'] }}_{{

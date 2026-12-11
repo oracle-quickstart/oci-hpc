@@ -18,7 +18,7 @@ This documentation is organized by task and audience.
 - [Monitoring architecture and configuration](Monitoring.md)
 - [GB200/GB300 memory-fabric deployments](GraceBlackwell-based-shapes.md)
 - [DGXC benchmarking](DGXC.md)
-- [Slurm monitoring metrics decision record](adr-slurm-monitoring-mysql-for-high-granularity-metrics.md)
+- [Slurm monitoring metrics decision record](../adr/adr-slurm-monitoring-mysql-for-high-granularity-metrics.md)
 - [Package versioning decision record](adr-versioning.md)
 
 

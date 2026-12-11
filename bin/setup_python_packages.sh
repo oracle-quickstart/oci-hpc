@@ -1,155 +1,50 @@
 #!/usr/bin/env bash
 #
-# Build the bootstrap Python environment with uv.
-#
-# Executed every time:
-# - select the uv cache location and the virtualenv build path
-# - compute the install marker from OS, architecture, Python version, and packages
-#
-# Executed once per install marker across the cluster:
-# - install uv/Python, create the virtualenv, and install Python requirements
-# - coordinate the install with ${UV_INSTALL_DIR}/python_install_in_progress
-# - record completion with ${UV_INSTALL_DIR}/python_install_success.<hash>
-#
-# The Python hash is computed from:
-# - ID, VERSION_ID, arch, and python_version
-# - the generated Python requirements content, including the selected CuPy wheel
-#
-# When ${VENV_PATH} is on a mounted/shared filesystem, the virtualenv is created
-# locally at /opt/uv_local/venv/${ID^}_${VERSION_ID}_${arch}/oci and then
-# replicated to the shared virtualenv path ${VENV_PATH} using parallel rsync.
+# Prepare shared third-party wheels, then install a separate venv on every node.
+# A shared lock protects wheelhouse creation; every node installs locally.
+# Install node-local uv and managed Python before preparing Python packages.
+# Healthchecks is installed on every node; only the controller requests mgmt.
 set -eu -o pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${script_dir}/common.sh"
 
-readonly CACHE_COPY_JOBS=16
-
-# Shared marker names used by common.sh locking helpers.
-marker_in_progress="${UV_INSTALL_DIR}/python_install_in_progress"
-marker_in_progress_hostname="${marker_in_progress}/hostname"
-arch=$(uname -m)
-
-export UV_SHARED_CACHE_DIR="${UV_INSTALL_DIR}/cache"
-export UV_PYTHON_INSTALL_DIR="${UV_INSTALL_DIR}/python"
-export UV_LOCAL_CACHE_DIR="/opt/uv_local/cache/"
-export UV_LOCAL_VENV_DIR="/opt/uv_local/venv/${ID^}_${VERSION_ID}_${arch}"
-export UV_LOCAL_VENV_PATH="${UV_LOCAL_VENV_DIR}/oci"
+readonly WHEELHOUSE_DIR="/config/wheelhouse"
+readonly SOURCE_DIR="/config/src"
 export UV_NO_PROGRESS="yes"
+export PIP_PROGRESS_BAR=off
 
-# Mutable install state selected during main().
-install_owner=""
-python_version=""
-requirements_content=""
-marker_install=""
-acquired=false
-publish_local_uv_cache=false
-shared_uv_cache_on_mounted_fs=false
-install_venv_on_local_disk=false
-VENV_INSTALL_PATH="${VENV_PATH}"
-
-trap 'if [[ "${acquired}" == true && -n "${marker_in_progress}" && -d "${marker_in_progress}" ]]; then rm -rf "${marker_in_progress}"; fi' EXIT
-
-# Treat non-root mount targets as shared filesystems where local staging is faster.
-path_is_on_mounted_filesystem() {
-  local path="${1}"
-  local existing_path="${path}"
-  local mount_target=""
-
-  while [[ ! -e "${existing_path}" && "${existing_path}" != "/" ]]; do
-    existing_path="$(dirname "${existing_path}")"
-  done
-
-  if command -v findmnt &>/dev/null; then
-    mount_target="$(findmnt -n -o TARGET -T "${existing_path}" 2>/dev/null || true)"
-    [[ -n "${mount_target}" && "${mount_target}" != "/" ]]
-    return
-  fi
-
-  while [[ "${existing_path}" != "/" ]]; do
-    if mountpoint -q "${existing_path}" 2>/dev/null; then
-      return 0
-    fi
-    existing_path="$(dirname "${existing_path}")"
-  done
-
-  return 1
-}
-
-# Prefer an existing shared uv cache, otherwise stage locally when the shared path is mounted.
-select_uv_cache() {
-  publish_local_uv_cache=false
-  shared_uv_cache_on_mounted_fs=false
-
-  if path_is_on_mounted_filesystem "${UV_SHARED_CACHE_DIR}"; then
-    shared_uv_cache_on_mounted_fs=true
-  fi
-
-  if [[ -d "${UV_SHARED_CACHE_DIR}" ]]; then
-    export UV_CACHE_DIR="${UV_SHARED_CACHE_DIR}"
-    echo "Using shared uv cache: ${UV_CACHE_DIR}"
-  elif [[ "${shared_uv_cache_on_mounted_fs}" == true ]]; then
-    sudo mkdir -p "${UV_LOCAL_CACHE_DIR}"
-    sudo chown -R "${install_owner}" "${UV_LOCAL_CACHE_DIR}" || true
-    export UV_CACHE_DIR="${UV_LOCAL_CACHE_DIR}"
-    publish_local_uv_cache=true
-    echo "Using local uv cache: ${UV_CACHE_DIR}"
-  else
-    sudo mkdir -p "${UV_SHARED_CACHE_DIR}"
-    sudo chown "${install_owner}" "${UV_SHARED_CACHE_DIR}" || true
-    export UV_CACHE_DIR="${UV_SHARED_CACHE_DIR}"
-    echo "Using shared uv cache on local filesystem: ${UV_CACHE_DIR}"
-  fi
-}
-
-# Build the virtualenv locally when the final venv path is on a mounted filesystem.
-select_venv_install_path() {
-  install_venv_on_local_disk=false
-  VENV_INSTALL_PATH="${VENV_PATH}"
-
-  if path_is_on_mounted_filesystem "${VENV_PATH}"; then
-    install_venv_on_local_disk=true
-    VENV_INSTALL_PATH="${UV_LOCAL_VENV_PATH}"
-    sudo install -d -o "${install_owner%:*}" -g "${install_owner#*:}" "${UV_LOCAL_VENV_DIR}" || true
-    sudo chown -R "${install_owner}" "${UV_LOCAL_VENV_DIR}" || true
-    echo "Using local uv venv install path: ${VENV_INSTALL_PATH}"
-  else
-    echo "Using shared uv venv install path on local filesystem: ${VENV_INSTALL_PATH}"
-  fi
-}
-
-# Generate the Python package set, including distro-specific Ansible constraints.
+# Generate the common Python package set.
 build_requirements_content() {
-  local cupy_pkg="${1}"
-  local content
-
-  content=$(cat <<EOF_REQUIREMENTS
+  cat <<EOF_REQUIREMENTS
 pip
 oci-cli
 
-# ansible.utils prerequisite
+# Ansible and dependencies required by its filters/modules
+ansible
+python-debian
+oci
 netaddr
+PyMySQL
 
-# healthchecks
-distro
-requests
+# used for rack-aware node ordering (and cluster admin)
+ClusterShell
 
-# healthchecks - check_gpu_setup.py
 # metrics-exporter - nvml_metrics_exporter.py
 psutil
 
-# metrics-exporter - nvml_metrics_exporter.py
+# metrics-exporter - nvml_metrics_exporter.py, nvlink_counters_exporter.py
 nvidia-ml-py
-
-# healthchecks - gpu_sdc_checker.py
-numpy
-${cupy_pkg}
 
 # metrics-exporter - pcie_faults_exporter.py
 pyudev
 
+# metrics-exporter
+requests
+
 # slurm monitoring
 mysql-connector-python
+requests
 
 # metrics-exporter
 prometheus_client
@@ -159,325 +54,202 @@ cachetools
 influx-line-protocol
 line-protocol-parser
 
-# Management CLI and its runtime dependencies
-mgmt @ file:///config/mgmt
-
 # ons_webhook.py.j2
 fastapi
 uvicorn
 EOF_REQUIREMENTS
+}
+
+# Build a package from a source directory copied into the node-local working directory.
+build_local_wheel() {
+  local package="${1}"
+
+  cp -a "${SOURCE_DIR}/${package}" "${package}"
+  uv build --no-config --no-sources --wheel --no-python-downloads \
+    --python "${python_executable}" --out-dir wheels "${package}"
+}
+
+# Called under the shared lock. Published wheelhouse directories stay immutable.
+prepare_wheelhouse() (
+  local package="${1:-}"
+  local -a local_wheels=()
+  local work_dir=""
+  local publish_tmp=""
+
+  if [[ -d "${wheelhouse_path}" ]]; then
+    if ! cmp -s <(printf '%s\n' "${requirements_content}") "${wheelhouse_path}/requirements.in"; then
+      echo "Wheelhouse requirements mismatch at ${wheelhouse_path}; refusing to reuse it" >&2
+      return 1
+    fi
+    echo "Wheelhouse already prepared: ${wheelhouse_path}"
+    return
+  fi
+
+  trap 'rm -rf "${work_dir}" "${publish_tmp}"' EXIT
+
+  work_dir=$(mktemp -d "${UV_INSTALL_DIR}/tmp/wheelhouse.XXXXXX")
+  export TMPDIR="${work_dir}/tmp"
+  mkdir -p "${TMPDIR}" "${work_dir}/wheels"
+  cd "${work_dir}"
+  printf '%s\n' "${requirements_content}" > wheels/requirements.in
+
+  # Binary-only downloads were verified on Ubuntu 24.04, Python 3.12,
+  # x86_64/aarch64, and CUDA 12/13. If a future dependency lacks a compatible
+  # wheel, pin a wheel-backed release or supply a prebuilt wheel. Supporting
+  # source builds would require revisiting build dependencies and validation.
+  if [[ -n "${package}" ]]; then
+    build_local_wheel "${package}"
+    local_wheels=(wheels/*.whl)
+  fi
+  uv venv --no-config --seed --no-python-downloads --python "${python_executable}" downloader
+  downloader/bin/python -m pip --cache-dir "${UV_CACHE_DIR}/pip" download \
+    --only-binary=:all: --dest wheels -r wheels/requirements.in "${local_wheels[@]}"
+
+  # Pin the downloaded set and its wheel hashes for offline installation.
+  uv pip compile --no-config --python "${python_executable}" \
+    --offline --no-index --no-build --find-links wheels \
+    --generate-hashes --no-header --no-annotate wheels/requirements.in -o wheels/requirements.txt
+
+  # uv tool install cannot enforce requirement hashes, so verify tool artifacts separately.
+  if [[ -n "${package}" ]]; then
+    (cd wheels && sha256sum ./*.whl requirements.in requirements.txt > SHA256SUMS)
+  fi
+
+  # Copy to FSS staging, then publish with a rename on the same filesystem.
+  publish_tmp=$(mktemp -d "${wheelhouse_path}.tmp.XXXXXX")
+  cp "${work_dir}/wheels/"* "${publish_tmp}/"
+  mv "${publish_tmp}" "${wheelhouse_path}"
+  echo "Published Python wheelhouse: ${wheelhouse_path}"
 )
 
-  if [[ "${USING_OL8}" == "true" ]]; then
-    content+=$'\n'"ansible-core==2.12.9"
-    content+=$'\n'"ansible==5.10.0"
-  else
-    content+=$'\n'"ansible"
-  fi
+# Prepare an immutable release wheelhouse; source changes require a version bump.
+prepare_local_wheelhouse() {
+  local package="${1}"
+  local extra="${2:-}"
+  local package_version
 
-  printf '%s\n' "${content}"
+  package_version=$(uv version --no-config --project "${SOURCE_DIR}/${package}" --short)
+  requirements_content="${package}${extra:+[${extra}]}==${package_version}"
+  wheelhouse_path="${WHEELHOUSE_DIR}/${package}/${package_version}/${platform}/python-${python_version}${extra:+-${extra}}"
+
+  sudo install -d -o "${install_owner%:*}" -g "${install_owner#*:}" "$(dirname "${wheelhouse_path}")"
+  run_with_mkdir_lock "${wheelhouse_path}.lock" "${package} wheelhouse" \
+    "${BOOTSTRAP_PYTHON_INSTALL_LOCK_TIMEOUT_SECONDS}" prepare_wheelhouse "${package}"
 }
 
-# Persist the shared cache path into uv's environment file under a small lock.
-record_shared_uv_cache_env() {
-  local env_file="${UV_INSTALL_DIR}/env"
-  local env_lock="${UV_INSTALL_DIR}/env.lockdir"
-  local env_tmp="${env_file}.tmp.$$"
-
-  if [[ ! -f "${env_file}" ]]; then
-    return
-  fi
-
-  run_with_mkdir_lock "${env_lock}" "uv env update" 60 \
-    bash -c 'grep -v "^export UV_CACHE_DIR=" "$1" > "$2" || true; printf "export UV_CACHE_DIR=\"%s\"\n" "$3" >> "$2"; mv "$2" "$1"' \
-    _ "${env_file}" "${env_tmp}" "${UV_SHARED_CACHE_DIR}"
-}
-
-# Copy a locally built uv cache to the shared location for other nodes to reuse.
-publish_uv_cache_to_shared() {
-  local publish_tmp="${UV_SHARED_CACHE_DIR}.tmp.$(hostname).$$"
-
-  if [[ -d "${UV_SHARED_CACHE_DIR}" ]]; then
-    record_shared_uv_cache_env
-    echo "Shared uv cache already exists; keeping existing cache: ${UV_SHARED_CACHE_DIR}"
-    return
-  fi
-
-  rm -rf "${publish_tmp}"
-  mkdir -p "${publish_tmp}"
-
-  # Drop build/intermediate cache entries before copying the cache tree to NFS.
-  uv cache prune --cache-dir "${UV_LOCAL_CACHE_DIR}" || true
-
-  if ! rsync_copy "${UV_LOCAL_CACHE_DIR}" "${publish_tmp}" "uv cache"; then
-    rm -rf "${publish_tmp}"
-    echo "Failed to copy local uv cache to publish directory: ${publish_tmp}" >&2
-    return 1
-  fi
-
-  sudo chown -R "${install_owner}" "${publish_tmp}" || true
-  if mv "${publish_tmp}" "${UV_SHARED_CACHE_DIR}" 2>/dev/null; then
-    record_shared_uv_cache_env
-    echo "Published local uv cache to shared cache: ${UV_SHARED_CACHE_DIR}"
-  elif [[ -d "${UV_SHARED_CACHE_DIR}" ]]; then
-    rm -rf "${publish_tmp}"
-    record_shared_uv_cache_env
-    echo "Shared uv cache already exists; keeping existing cache: ${UV_SHARED_CACHE_DIR}"
-  else
-    rm -rf "${publish_tmp}"
-    echo "Failed to publish local uv cache to shared cache: ${UV_SHARED_CACHE_DIR}" >&2
-    return 1
-  fi
-}
-
-# Copy a local file tree with a single rsync process.
-rsync_copy() {
-  local source_dir="${1}"
-  local publish_tmp="${2}"
-  local label="${3}"
-  local t_start
-
-  t_start=$(date +%s)
-
-  if rsync -a "${source_dir}/" "${publish_tmp}/"; then
-    echo "Moved ${label} in $(($(date +%s) - t_start))s"
-    return 0
-  fi
-
-  echo "Failed to move ${label} after $(($(date +%s) - t_start))s" >&2
-  return 1
-}
-
-# Split large file trees across parallel rsync processes to speed up publishing.
-rsync_parallel_copy() {
-  local source_dir="${1}"
-  local publish_tmp="${2}"
-  local label="${3}"
-  local file_list_dir
-  local file_list
-  local rsync_pid
-  local rsync_rc=0
-  local copy_rc=0
-  local -a rsync_pids=()
-  local t_start
-
-  file_list_dir=$(mktemp -d)
-  t_start=$(date +%s)
-
-  if (
-    trap 'rm -rf "${file_list_dir}"' EXIT
-
-    find "${source_dir}" \( -type f -o -type l \) -printf "%P\n" > "${file_list_dir}/files" || return 1
-    split -n "l/${CACHE_COPY_JOBS}" "${file_list_dir}/files" "${file_list_dir}/files." || return 1
-
-    for file_list in "${file_list_dir}"/files.*; do
-      [[ -s "${file_list}" ]] || continue
-      rsync -a --files-from="${file_list}" "${source_dir}" "${publish_tmp}" &
-      rsync_pids+=("$!")
-    done
-
-    for rsync_pid in "${rsync_pids[@]}"; do
-      if ! wait "${rsync_pid}"; then
-        rsync_rc=1
-      fi
-    done
-
-    return "${rsync_rc}"
-  ); then
-    copy_rc=0
-  else
-    copy_rc=$?
-  fi
-
-  if [[ "${copy_rc}" -eq 0 ]]; then
-    echo "Moved ${label} in $(($(date +%s) - t_start))s"
-  else
-    echo "Failed to move ${label} after $(($(date +%s) - t_start))s" >&2
-  fi
-  return "${copy_rc}"
-}
-
-# Rewrite venv scripts from the local staging path to the final shared path.
-rewrite_local_venv_paths() {
-  local escaped_local
-  local escaped_shared
-
-  if [[ "${VENV_INSTALL_PATH}" == "${VENV_PATH}" ]]; then
-    return
-  fi
-
-  escaped_local=$(printf '%s\n' "${VENV_INSTALL_PATH}" | sed 's/[\/&]/\\&/g')
-  escaped_shared=$(printf '%s\n' "${VENV_PATH}" | sed 's/[\/&]/\\&/g')
-
-  while IFS= read -r -d '' file; do
-    if grep -Iq -- "${VENV_INSTALL_PATH}" "${file}"; then
-      sed -i "s/${escaped_local}/${escaped_shared}/g" "${file}"
-    fi
-  done < <(find "${VENV_INSTALL_PATH}" -type f -print0)
-}
-
-# Publish a locally staged virtualenv atomically enough to recover on move failure.
-publish_uv_venv_to_shared() {
-  local publish_tmp="${VENV_PATH}.tmp.$(hostname).$$"
-  local previous_path="${VENV_PATH}.previous.$(hostname).$$"
-  local publish_owner
-
-  if [[ "${install_venv_on_local_disk}" != true ]]; then
-    return
-  fi
-
-  rm -rf "${publish_tmp}"
-  rm -rf "${previous_path}"
-  mkdir -p "${publish_tmp}"
-
-  rewrite_local_venv_paths
-  if ! rsync_parallel_copy "${VENV_INSTALL_PATH}" "${publish_tmp}" "uv venv"; then
-    rm -rf "${publish_tmp}"
-    echo "Failed to copy local uv venv to publish directory: ${publish_tmp}" >&2
-    return 1
-  fi
-
-  publish_owner="$(stat -c '%U:%G' "${publish_tmp}" 2>/dev/null || true)"
-  if [[ "${publish_owner}" != "${install_owner}" ]]; then
-    echo "Fixing uv venv ownership before publish: ${publish_tmp}"
-    sudo chown -R "${install_owner}" "${publish_tmp}" || true
-  fi
-
-  echo "Publishing uv venv to shared path: ${VENV_PATH}"
-  if [[ -e "${VENV_PATH}" || -L "${VENV_PATH}" ]]; then
-    echo "Moving previous uv venv aside: ${VENV_PATH}"
-    mv "${VENV_PATH}" "${previous_path}"
-  fi
-  if mv "${publish_tmp}" "${VENV_PATH}"; then
-    if [[ -e "${previous_path}" || -L "${previous_path}" ]]; then
-      echo "Removing previous uv venv: ${previous_path}"
-      rm -rf "${previous_path}"
-    fi
-  else
-    if [[ -e "${previous_path}" || -L "${previous_path}" ]]; then
-      mv "${previous_path}" "${VENV_PATH}"
-    fi
-    return 1
-  fi
-  echo "Published local uv venv to shared path: ${VENV_PATH}"
-}
-
-# Install uv if needed, create the requested Python/venv, and install requirements.
 install_python_environment() {
-  local proj_dir
-  local requirements
+  local installed_requirements="${VENV_PATH}/.requirements.txt"
 
-  if ! command -v uv &>/dev/null; then
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-  fi
-  source "${UV_INSTALL_DIR}/env"
-
-  if [[ "${install_venv_on_local_disk}" == true ]]; then
-    rm -rf "${VENV_INSTALL_PATH}"
+  # Reuse only when both the interpreter and the installed requirements match.
+  if [[ "${VENV_PATH}/bin/python" -ef "${python_executable}" ]] &&
+     cmp -s "${wheelhouse_path}/requirements.txt" "${installed_requirements}"; then
+    echo "Local Python environment already installed: ${VENV_PATH}"
+    return
   fi
 
-  uv python install "${python_version}"
-  uv venv --python "${python_version}" --relocatable "${VENV_INSTALL_PATH}"
-  source "${VENV_INSTALL_PATH}/bin/activate"
-
-  # Create a temporary directory to avoid littering the home directory.
-  proj_dir=$(mktemp -d)
-  (
-    trap 'rm -rf "${proj_dir}"' EXIT
-    requirements="${proj_dir}/requirements.txt"
-    printf '%s\n' "${requirements_content}" > "${requirements}"
-
-    echo "--- 8< --- Python Requirements: ${requirements} --- 8< ---"
-    cat "${requirements}"
-    echo "--- >8 --- Python Requirements --- >8 ---"
-
-    # Run installation in temporary directory to pollute less.
-    cd "${proj_dir}"
-    uv pip install --link-mode=copy -r "${requirements}"
-  )
-
-  publish_uv_venv_to_shared
+  # Recreate incomplete environments or install a different selected wheel set.
+  sudo rm -rf -- "${VENV_PATH}"
+  uv venv --no-config --offline --no-python-downloads \
+    --python "${python_executable}" "${VENV_PATH}"
+  uv pip install --no-config --no-cache --python "${VENV_PATH}/bin/python" \
+    --offline --no-index --no-build --require-hashes --link-mode=copy --compile-bytecode \
+    --find-links "${wheelhouse_path}" -r "${wheelhouse_path}/requirements.txt"
+  uv pip check --no-config --python "${VENV_PATH}/bin/python"
+  cp "${wheelhouse_path}/requirements.txt" "${installed_requirements}"
+  echo "Installed local Python environment: ${VENV_PATH}"
 }
 
-# Ensure future shells use the shared cache, publishing a local cache in the background.
-finalize_uv_cache() {
-  if [[ -d "${UV_SHARED_CACHE_DIR}" ]]; then
-    export UV_CACHE_DIR="${UV_SHARED_CACHE_DIR}"
-    record_shared_uv_cache_env
-    echo "Using shared uv cache after install: ${UV_CACHE_DIR}"
-  elif [[ "${publish_local_uv_cache}" == true && "${shared_uv_cache_on_mounted_fs}" == true ]]; then
-    echo "Publishing local uv cache to shared cache in the background: ${UV_SHARED_CACHE_DIR}"
-    (
-      trap '' HUP
-      trap - EXIT
-      publish_uv_cache_to_shared
-    ) </dev/null >> "${UV_INSTALL_DIR}/cache_publish.log" 2>&1 &
+# Install each tool independently of the common environment and other tools.
+install_tool() {
+  local wheelhouse_path="${1}"
+  local toolname="${2}"
+  local tool_path="${UV_TOOL_DIR}/${toolname}"
+  local installed_requirements="${tool_path}/.requirements.txt"
+
+  if [[ "${tool_path}/bin/python" -ef "${python_executable}" ]] &&
+     cmp -s "${wheelhouse_path}/requirements.txt" "${installed_requirements}"; then
+    echo "Local ${toolname} tool already installed: ${tool_path}"
+    return
   fi
+
+  # Clear installation marker.
+  rm -f "${installed_requirements}"
+
+  # uv tool install has no --require-hashes option; verify all published files
+  # before installing offline with the artifact set's exact version constraints.
+  (cd "${wheelhouse_path}" && sha256sum -c SHA256SUMS)
+  uv tool install --no-config --offline --no-index --no-build --no-python-downloads \
+    --python "${python_executable}" --link-mode=copy --force --compile-bytecode \
+    --find-links "${wheelhouse_path}" --constraints "${wheelhouse_path}/requirements.txt" \
+    "$(cat "${wheelhouse_path}/requirements.in")"
+  uv pip check --no-config --python "${tool_path}/bin/python"
+  cp "${wheelhouse_path}/requirements.txt" "${installed_requirements}"
+  echo "Installed isolated ${toolname} tool: ${tool_path}"
 }
 
 main() {
-  local cupy_pkg
+  local install_owner
+  local python_version
+  local python_executable
   local cuda_major=12
-  local python_setup_hash
+  local requirements_content
+  local requirements_hash
+  local platform
+  local wheelhouse_path
 
   if [[ "${ID}" == "ubuntu" ]]; then
     install_owner="ubuntu:ubuntu"
   else
     install_owner="opc:opc"
   fi
-  sudo install -d -o "${install_owner%:*}" -g "${install_owner#*:}" "${UV_INSTALL_DIR}" "${UV_PYTHON_INSTALL_DIR}" || true
+  sudo install -d -o "${install_owner%:*}" -g "${install_owner#*:}" \
+    "${UV_INSTALL_DIR}/tmp" "${UV_CACHE_DIR}" "${UV_TOOL_DIR}" "${UV_TOOL_BIN_DIR}"
+  bash "${script_dir}/setup_uv.sh"
 
-  # Choose cache and venv paths before hashing so install behavior matches the host.
-  select_uv_cache
-  select_venv_install_path
-
-  # OL8 stays on older Python/Ansible support; newer images use the current default.
-  if [[ "${USING_OL8}" == "true" ]]; then
-    python_version="3.10"
-  else
-    python_version="3.12"
-  fi
-
+  # Install the pinned interpreter locally from the shared archive mirror.
+  python_version=$(bash "${script_dir}/setup_python.sh")
+  python_executable=$(uv python find --no-config --managed-python \
+    --no-python-downloads --offline "${python_version}")
   if compgen -G "/usr/local/cuda-13*" >/dev/null; then
     cuda_major=13
   elif ! compgen -G "/usr/local/cuda-12*" >/dev/null; then
     echo "/usr/local/cuda not found. Defaulting to CUDA 12" >&2
   fi
-  cupy_pkg="cupy-cuda${cuda_major}x"
+  requirements_content=$(build_requirements_content)
+  # Hash the exact content written to requirements.in, including its final newline.
+  requirements_hash=$(printf '%s\n' "${requirements_content}" | sha256sum | cut -c1-7)
+  platform="${ID^}_${VERSION_ID}_$(uname -m)"
+  wheelhouse_path="${WHEELHOUSE_DIR}/${platform}/python-${python_version}-cuda${cuda_major}-req-${requirements_hash}"
 
-  # The install marker changes whenever platform details or requirements change.
-  requirements_content=$(build_requirements_content "${cupy_pkg}")
-  python_setup_hash=$(printf '%s\n' \
-    "id=${ID}" \
-    "version_id=${VERSION_ID}" \
-    "arch=${arch}" \
-    "python_version=${python_version}" \
-    "${requirements_content}" | sha256sum | awk '{print $1}')
-  marker_install="${UV_INSTALL_DIR}/python_install_success.${python_setup_hash}"
-
-  if [[ -f "${marker_install}" ]]; then
-    echo "Python is already set up"
-    exit 0
-  fi
-
-  # Only the node that acquires the lock performs the environment build.
-  acquire_install_lock "Python environment" "${BOOTSTRAP_PYTHON_INSTALL_LOCK_TIMEOUT_SECONDS}"
-  if [[ "${acquired}" != true ]]; then
-    if [[ -f "${marker_install}" ]]; then
-      echo "Python is already set up"
-      exit 0
-    fi
-
-    echo "Python installation/setup in progress for >${BOOTSTRAP_PYTHON_INSTALL_LOCK_TIMEOUT_SECONDS}s"
-    exit 1
-  fi
-
+  sudo install -d -o "${install_owner%:*}" -g "${install_owner#*:}" "${WHEELHOUSE_DIR}/${platform}"
+  run_with_mkdir_lock "${wheelhouse_path}.lock" "Python wheelhouse" \
+    "${BOOTSTRAP_PYTHON_INSTALL_LOCK_TIMEOUT_SECONDS}" prepare_wheelhouse
   install_python_environment
-  finalize_uv_cache
 
-  # Mark this exact environment as installed and remove obsolete success markers.
-  touch "${marker_install}"
-  find "${UV_INSTALL_DIR}" -maxdepth 1 -type f -name 'python_install_success.*' ! -name "$(basename "${marker_install}")" -delete
+  # Expose Ansible and ClusterShell commands alongside the other stack entry points.
+  ln -sf "${VENV_PATH}"/bin/ansible* "${UV_TOOL_BIN_DIR}/"
+  ln -sf "${VENV_PATH}"/bin/{clush,nodeset,clubak,cluset} "${UV_TOOL_BIN_DIR}/"
+  sudo ln -sf "${UV_TOOL_BIN_DIR}"/{clush,nodeset,clubak,cluset} /usr/local/bin/
+
+  # Make the wheelhouse-installed OCI CLI available to shells and sudo.
+  ln -sf "${VENV_PATH}/bin/oci" "${UV_TOOL_BIN_DIR}/oci"
+  sudo ln -sf "${UV_TOOL_BIN_DIR}/oci" /usr/local/bin/oci
+  # Generate completion for the installed CLI/Click version.
+  sudo install -d -m 0755 /etc/bash_completion.d
+  _OCI_COMPLETE=bash_source "${VENV_PATH}/bin/oci" | sudo tee /etc/bash_completion.d/oci > /dev/null
+  sudo chmod 0644 /etc/bash_completion.d/oci
+
+  # Match the healthchecks role in site/compute/login/monitoring playbooks.
+  prepare_local_wheelhouse healthchecks "cuda${cuda_major}"
+  UV_TOOL_BIN_DIR="${UV_INSTALL_DIR}/healthchecks" install_tool "${wheelhouse_path}" healthchecks
+
+  # Only controller.sh requests mgmt; other nodes use the SSH wrapper.
+  if [[ "${1:-}" != "--install-mgmt" ]]; then
+    return
+  fi
+
+  prepare_local_wheelhouse mgmt
+  install_tool "${wheelhouse_path}" mgmt
 }
 
 main "$@"

@@ -1,2 +1,4 @@
 ---
 nfs_client_marker: ""
+# Bound systemd mount attempts for ordinary NFS and FSS mounts on all node roles.
+nfs_client_mount_timeout: "60s"

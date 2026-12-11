@@ -76,7 +76,7 @@ from lib.versions import dr_hpc_version
         nodes (Compute HPC RDMA Authentication and Compute HPC RDMA Auto-Configuration).
 
         All the following actions will destroy data on /mnt/localdisk:
-        localdisk-recover will recover a failed /mnt/localdisk by recreating the RAID0 array and reformatting it. 
+        localdisk-recover will recover a failed /mnt/localdisk by recreating the RAID0 array and reformatting it.
         localdisk-raid0 will recreate the /mnt/localdisk as a RAID0 array, which is the default configuration.
         localdisk-raid10 will recreate the /mnt/localdisk as a RAID10 array, which provides redundancy at the cost of usable capacity.
         """
@@ -224,4 +224,4 @@ def reconfigure(ctx, cfg, nodes, action, command, playbook, version):
         elif action == "localdisk-raid10":
             logger.info(f"Recreating /mnt/localdisk as RAID10 on nodes: {nodeset_str}")
             logger.warning("This will destroy all data on the local NVMe drives!")
-            run_command(nodes, "/config/bin/custom_ansible.sh recover_localdisk -e redundancy=true -e force_recovery=true")        
+            run_command(nodes, "/config/bin/custom_ansible.sh recover_localdisk -e redundancy=true -e force_recovery=true")

@@ -6,7 +6,7 @@
 #region           = "${var.region}"
 #}
 
-# provider for home region for auth token provisioning
+# Provider for resources that must be managed in the tenancy home region.
 provider "oci" {
   alias  = "home"
   region = var.home_region

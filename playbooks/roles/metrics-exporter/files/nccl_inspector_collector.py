@@ -100,6 +100,7 @@ ON DUPLICATE KEY UPDATE id = id
 RETENTION_DELETE_SQL = f"DELETE FROM {TABLE_NAME} WHERE dump_timestamp_us < %s LIMIT 10000"
 
 run = True
+table_ready = False
 
 
 def signal_handler(signum, frame):
@@ -193,25 +194,21 @@ class State:
 
 
 def connect():
-    while run:
-        try:
-            conn = mysql.connector.connect(
-                host=DB_HOST, port=DB_PORT, user=DB_USER,
-                password=DB_PASSWORD, database=DB_NAME, connection_timeout=10,
-            )
-            logger.info(f"Connected to MySQL {DB_HOST}:{DB_PORT}/{DB_NAME}")
-            return conn
-        except mysql.connector.Error as e:
-            logger.error(f"Could not connect to database: {e}; retrying in 30s")
-            time.sleep(30)
-    sys.exit(0)
+    return mysql.connector.connect(
+        host=DB_HOST, port=DB_PORT, user=DB_USER,
+        password=DB_PASSWORD, database=DB_NAME, connection_timeout=10,
+    )
 
 
 @contextmanager
 def transaction(conn):
     """Commit a database transaction or roll it back if any operation fails."""
+    global table_ready
     try:
         with conn.cursor() as cursor:
+            if not table_ready:
+                cursor.execute(DDL)
+                table_ready = True
             yield cursor
         conn.commit()
     except Exception:
@@ -219,16 +216,17 @@ def transaction(conn):
         raise
 
 
-def flush_batch(cursor, rows):
+def flush_batch(conn, rows):
     if rows:
-        cursor.executemany(INSERT_SQL, rows)
+        with transaction(conn) as cursor:
+            cursor.executemany(INSERT_SQL, rows)
         count = len(rows)
         rows.clear()
         return count
     return 0
 
 
-def ingest_plain_file(conn, path, state):
+def ingest_plain_file(path, state):
     """Tail a plain .log dump file from the last known offset."""
     offset = state.get(path, 0)
     size = Path(path).stat().st_size
@@ -241,7 +239,9 @@ def ingest_plain_file(conn, path, state):
     rows = []
     slurm_job_id = job_id_for(path)
     try:
-        with transaction(conn) as cursor, open(path, "r", errors="replace") as f:
+        # One connection serves all batches of this file; it is closed before
+        # returning, so no session lingers between polls.
+        with connect() as conn, open(path, "r", errors="replace") as f:
             f.seek(offset)
             new_offset = offset
             while True:
@@ -256,9 +256,9 @@ def ingest_plain_file(conn, path, state):
                 if row := parse_record(line, slurm_job_id, path):
                     rows.append(row)
                     if len(rows) >= BATCH_SIZE:
-                        inserted += flush_batch(cursor, rows)
+                        inserted += flush_batch(conn, rows)
                 new_offset = f.tell()
-            inserted += flush_batch(cursor, rows)
+            inserted += flush_batch(conn, rows)
     except OSError as e:
         logger.error(f"Error reading {path}: {e}")
         return 0
@@ -267,19 +267,20 @@ def ingest_plain_file(conn, path, state):
     return inserted
 
 
-def apply_retention(conn):
+def apply_retention():
     """Drop rows and finished job directories older than the retention window."""
     if RETENTION_DAYS <= 0:
         return
     cutoff_us = int((time.time() - RETENTION_DAYS * 86400) * 1e6)
     total = 0
-    while True:
-        with transaction(conn) as cursor:
-            cursor.execute(RETENTION_DELETE_SQL, (cutoff_us,))
-            deleted = cursor.rowcount
-        total += deleted
-        if deleted < 10000:
-            break
+    with connect() as conn:
+        while True:
+            with transaction(conn) as cursor:
+                cursor.execute(RETENTION_DELETE_SQL, (cutoff_us,))
+                deleted = cursor.rowcount
+            total += deleted
+            if deleted < 10000:
+                break
     if total:
         logger.info(f"Retention removed {total} rows older than {RETENTION_DAYS} days")
 
@@ -299,12 +300,12 @@ def apply_retention(conn):
             logger.error(f"Error removing {job_dir}: {e}")
 
 
-def scan(conn, state):
+def scan(state):
     total = 0
     for path in sorted(str(path) for path in Path(DUMP_DIR).rglob("*.log")):
         if not run:
             break
-        total += ingest_plain_file(conn, path, state)
+        total += ingest_plain_file(path, state)
     if total:
         logger.info(f"Ingested {total} collective records")
     # Drop state entries for files removed by retention.
@@ -327,28 +328,26 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
 
     state = State(STATE_FILE)
-    conn = connect()
-    with transaction(conn) as cursor:
-        cursor.execute(DDL)
-    logger.info(f"Ensured table {DB_NAME}.{TABLE_NAME}")
+    try:
+        with connect() as conn, transaction(conn):
+            pass
+        logger.info(f"Ensured table {DB_NAME}.{TABLE_NAME}")
+    except mysql.connector.Error as e:
+        logger.error(f"Could not connect to database: {e}; will retry on next poll")
 
-    last_retention = 0.0
+    last_retention = time.monotonic()
     while run:
         try:
             if os.path.isdir(DUMP_DIR):
-                scan(conn, state)
+                scan(state)
         except (mysql.connector.Error, OSError, json.JSONDecodeError) as e:
             logger.error(f"Scan failed: {e}")
+        if RETENTION_DAYS > 0 and time.monotonic() - last_retention >= 3600:
             try:
-                conn.ping(reconnect=True, attempts=3, delay=5)
-            except mysql.connector.Error:
-                conn = connect()
-        if time.time() - last_retention > 3600:
-            try:
-                apply_retention(conn)
+                apply_retention()
             except (mysql.connector.Error, OSError) as e:
                 logger.error(f"Retention failed: {e}")
-            last_retention = time.time()
+            last_retention = time.monotonic()
         time.sleep(POLL_INTERVAL)
 
 

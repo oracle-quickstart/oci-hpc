@@ -1,0 +1,9 @@
+# Git expands these placeholders in source archives, including GitHub ZIP downloads.
+base_version: "3.4.0"
+
+# Uncomment to override the derived version when deploying modified source.
+# This value is used verbatim. Checkouts read Git metadata; ZIPs use the fields below.
+# version: "3.3.0+my_special_edits_to_fix_bla"
+source:
+  revision: "$Format:%H$"
+  describe: "$Format:%(describe:tags,match=v[0-9]*,exclude=*[-_]*)$"

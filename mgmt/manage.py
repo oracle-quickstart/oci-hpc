@@ -20,6 +20,7 @@ DEFAULTS = {
     "multi_nodes_healthchecks": True,
     "multi_nodes_healthchecks_frequency": 24,
     "manage_hosts": False,
+    "run_recommendations": False,
 }
 
 DEFAULT_CONFIG_PATHS = [
@@ -51,6 +52,7 @@ def load_config(path: str | None) -> dict:
         "multi_nodes_healthchecks": cfg.getboolean(section, "multi_nodes_healthchecks"),
         "multi_nodes_healthchecks_frequency": cfg.getint(section, "multi_nodes_healthchecks_frequency"),
         "manage_hosts": cfg.getboolean(section, "manage_hosts"),
+        "run_recommendations": cfg.getboolean(section, "run_recommendations"),
         "write_node_function_ocid": cfg.get(section, "write_node_function_ocid", fallback=None),
 
 
@@ -58,6 +60,7 @@ def load_config(path: str | None) -> dict:
 
 
 @click.group()
+@click.version_option(package_name="mgmt", prog_name="mgmt")
 @click.option(
     "--config",
     "config_path",

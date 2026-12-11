@@ -1,5 +1,6 @@
 ---
-- hosts: localhost
+- name: Update HTTP server metadata to configuring
+  hosts: localhost
   become: true
   vars:
     http_server_status: "configuring"
@@ -10,7 +11,8 @@
       ansible.builtin.include_role:
         name: http_server
 
-- hosts: localhost
+- name: Update HTTP server metadata to configured
+  hosts: localhost
   become: true
   vars:
     http_server_status: "configured"

@@ -22,6 +22,9 @@ $(VENDOR):
 	@$(JB) install $(GRAFONNET_GEN_REPO_URL)
 	@$(JB) install $(GRAFONNET_LIB_REPO_URL)
 
+# Rebuild Node Lifecycle when its embedded query changes.
+node-lifecycle.json: node-lifecycle.jsonnet node-lifecycle.sql g.libsonnet
+
 # Pattern rule: build .json from .jsonnet
 %.json: %.jsonnet | $(VENDOR)
 	@echo "Building $@"

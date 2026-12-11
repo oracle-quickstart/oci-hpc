@@ -15,7 +15,7 @@ sequenceDiagram
     participant TF as Terraform
     participant OCI as OCI APIs
     participant FSS as File Storage
-    participant Reg as Container Registry
+    participant Obj as Object Storage
     participant Func as Functions Service
     participant Events as Events Service
     participant Queue as Queue Service
@@ -38,9 +38,10 @@ sequenceDiagram
 
     rect rgb(255, 240, 230)
         Note over TF,Queue: Phase 3: Event Infrastructure
-        TF->>Reg: Create or use Function image repository
-        TF->>TF: Build, mirror, or push Function image as configured
+        TF->>TF: Build or download Function code archive
+        TF->>Obj: Create archive bucket and upload archive
         TF->>Func: Create Functions application and write_node_function
+        Func->>Obj: Read archive using application resource principal
         TF->>Queue: Create queue (120-second visibility timeout)
         TF->>Events: Create launchinstance.end rule
         TF->>Events: Create terminateinstance.begin rule

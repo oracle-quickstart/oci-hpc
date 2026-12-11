@@ -4,17 +4,13 @@ This page explains how OCI HPC Cluster Stack uses OCI services and host-side aut
 
 ## Serverless Part
 
-![Architecture overview](../images/Serverless_diagram.png)
+![Architecture overview](images/Serverless_diagram.png)
 
-This implementation uses [Functions](https://docs.oracle.com/en-us/iaas/Content/Functions/Concepts/functionsoverview.htm) and [Events](https://docs.oracle.com/en-us/iaas/Content/Events/Concepts/eventsoverview.htm) to communicate the status of the nodes to a [Queue](https://docs.oracle.com/en-us/iaas/Content/queue/overview.htm). The creation of the function requires an [Auth Token](https://docs.oracle.com/en-us/iaas/Content/Registry/Tasks/registrygettingauthtoken.htm) to authenticate to the [Oracle Registry](https://docs.oracle.com/en-us/iaas/Content/Registry/Concepts/registryoverview.htm) where the function image is stored. Auth Tokens are limited and an existing one can be specified during the configuration.
-
-> [!WARNING]
-> By default, a user is limited are limited to 2 Auth Tokens. It is recommended to use an existing Auth Token that can be created in your home region prior to the stack deployment. In case you do not select *"Use existing auth token"*, a Auth Token will be created.
-> Please note that after the creation, some time (up to 5 minutes) is needed for the Auth Token to be valid to authenticate with `docker login`. This is why a `time_sleep` resource is executed in Terraform.
+This implementation uses [Functions](https://docs.oracle.com/en-us/iaas/Content/Functions/Concepts/functionsoverview.htm) and [Events](https://docs.oracle.com/en-us/iaas/Content/Events/Concepts/eventsoverview.htm) to communicate the status of the nodes to a [Queue](https://docs.oracle.com/en-us/iaas/Content/queue/overview.htm). The function is deployed from a code archive stored in Object Storage.
 
 ## Workflow
 
-![Workflow for node configuration](../images/workflow.png)
+![Workflow for node configuration](images/workflow.png)
 
 ### Serverless function
 

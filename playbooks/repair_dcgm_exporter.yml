@@ -1,0 +1,76 @@
+---
+- name: Repair DCGM Exporter on this NVIDIA GPU compute node
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    dcgm_exporter_strict: true
+  pre_tasks:
+    # Ensure shared /config cache directories exist for this node.
+    - name: Prepare shared cache paths
+      ansible.builtin.import_tasks: tasks/prepare_thirdparty_paths.yml
+  tasks:
+    # The selected node uses its own DCGM version.
+    - name: Install the exporter paired with the node's DCGM version
+      ansible.builtin.include_role:
+        name: metrics-exporter
+        tasks_from: dcgm_exporter.yml
+      when:
+        - cluster_monitoring | default(false) | bool
+        - "'GPU' in shape"
+        - "'BM.GPU.MI' not in shape"
+
+    - name: Require a paired release for repair
+      ansible.builtin.assert:
+        that:
+          - dcgm_exporter_release | default({}) | length > 0
+        fail_msg: "No paired dcgm-exporter release was found; repair did not complete."
+      when:
+        - cluster_monitoring | default(false) | bool
+        - "'GPU' in shape"
+        - "'BM.GPU.MI' not in shape"
+
+    # Apply a queued restart before checking the endpoint.
+    - name: Apply the DCGM Exporter service restart
+      ansible.builtin.meta: flush_handlers
+
+    - name: Restart after an explicit source build repair
+      become: true
+      ansible.builtin.systemd:
+        name: dcgm-exporter
+        state: restarted
+      when:
+        - dcgm_exporter_install_method | default('package') == 'build'
+        - dcgm_exporter_release | default({}) | length > 0
+
+    - name: Verify DCGM Exporter serves GPU metrics
+      when:
+        - cluster_monitoring | default(false) | bool
+        - "'GPU' in shape"
+        - "'BM.GPU.MI' not in shape"
+        - dcgm_exporter_release | default({}) | length > 0
+        - not ansible_check_mode
+      block:
+        # HELP lines can be present even when no GPU samples are emitted.
+        - name: Check DCGM Exporter GPU metrics
+          ansible.builtin.uri:
+            url: http://127.0.0.1:9400/metrics
+            return_content: true
+            status_code: 200
+          register: dcgm_exporter_metrics
+          retries: 12
+          delay: 3
+          until:
+            - dcgm_exporter_metrics.status | default(0) == 200
+            - dcgm_exporter_metrics.content | default('') is search('(?m)^DCGM_FI_DEV_[A-Z0-9_]+\{')
+          failed_when: false
+
+        - name: Require DCGM Exporter GPU metrics
+          ansible.builtin.assert:
+            that:
+              - dcgm_exporter_metrics.status | default(0) == 200
+              - dcgm_exporter_metrics.content | default('') is search('(?m)^DCGM_FI_DEV_[A-Z0-9_]+\{')
+            fail_msg: >-
+              dcgm-exporter {{ dcgm_exporter_release_tag }} reports the selected version,
+              but http://127.0.0.1:9400/metrics is not serving GPU samples.
+              Check the dcgm-exporter service log and /etc/dcgm-counters.csv.

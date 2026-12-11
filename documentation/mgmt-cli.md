@@ -5,20 +5,62 @@
 
 CLI Utility for managing your cluster.
 
+Terraform sets the initial size and instance configuration for instance pools,
+cluster networks, and GPU memory clusters. After deployment, use `mgmt` to scale
+and `mgmt clusters update-instance-config` to change the configuration. Reapplies
+preserve these settings; Resource Manager inputs show the deployment values.
+
+Keep `node_count` unchanged: setting it to zero deletes the Terraform-managed
+default compute cluster and its instances. A later apply can recreate a cluster
+deleted through `mgmt`. Terraform continues to manage other infrastructure.
+Standalone instance counts remain managed by Terraform.
+
 ```bash
 Usage: mgmt [OPTIONS] COMMAND [ARGS]...
 ```
 
 ## Root Options
 
+- `--version` - Show the installed mgmt package version and exit
 - `--config FILE` - Path to config file (INI). Can also be set via `MGMT_CONFIG`
 - `--debug / --no-debug` - Enable debug log output
 - `--clush-parallel-executions INTEGER` - Number of parallel `clush` executions
-- `--active-healthchecks / --no-active-healthchecks` - Enable or disable active healthchecks
+- `--active-healthchecks / --no-active-healthchecks` - Enable or disable active healthchecks. The resolved setting from configuration and CLI overrides is written to the inventory when creating a new cluster.
 - `--active-healthchecks-frequency INTEGER` - Active healthchecks frequency in hours
 - `--multi-nodes-healthchecks / --no-multi-nodes-healthchecks` - Enable or disable multi-node healthchecks
 - `--multi-nodes-healthchecks-frequency INTEGER` - Multi-node healthchecks frequency in hours
 - `--manage-hosts / --no-manage-hosts` - Update `/etc/hosts` across nodes from database data
+
+## Shared table output
+
+`nodes list`, `nodes get` subcommands, `fabrics list`, `images list`,
+`configurations list`, `configurations get`, and `recommendations list` share
+these output options:
+
+| Option | Behavior |
+| --- | --- |
+| `--format tabular\|node\|csv\|json\|yaml` | Table, per-entry detail table, or machine-readable entries. Defaults to `tabular`; get commands default to `node`. |
+| `--columns TEXT` | Ordered column names or groups. `DEFAULT` selects the usual columns, `HIDDEN` selects columns omitted by default, `ALL` selects every column, and `LIST` prints available names without fetching data. Get commands default to `ALL`. |
+| `--sort TEXT` | Comma-separated columns, sorted ascending with nulls last. Sort columns need not be displayed. |
+| `--style lines\|box\|none` | Table borders. Defaults to a box in a terminal and no borders when redirected. |
+| `--no-header` | Omit table or CSV headers. |
+| `--width INTEGER` | Set table width without changing the terminal environment. |
+
+Node commands provide
+`HC` (usual node columns with the raw recommendation, followed by active, passive,
+and multi-node healthcheck columns) and `SIMPLE` (columns other than
+healthcheck logs). Groups are case-insensitive; column names are case-sensitive.
+Use `+` and `-` to add or remove columns, for example
+`--columns DEFAULT,+rack_id,-serial`. The selected order is retained in every
+format. JSON and YAML contain lists of objects with native numbers, booleans,
+lists, and nulls, including an empty list when no records match. Diagnostics
+are written to stderr.
+
+```bash
+mgmt nodes list --columns hostname,assessment --sort hostname --format json
+mgmt fabrics list --columns id,host_counts --format yaml
+mgmt configurations list --columns name,shape,max_number_nodes --format csv
+```
 
 ## Main Commands
 
@@ -71,7 +113,7 @@ Usage: mgmt clusters create [OPTIONS]
 - `--compute-network-block-id TEXT` - Use all unused GPU memory fabrics in this compute network block
 - `--compute-hpc-island-id TEXT` - Use all unused GPU memory fabrics in this compute HPC island
 - `--memorycluster TEXT` - Name used for the memory cluster fabric, default will be cluster_xxxxx with xxxxx the last 5 character of the fabric ocid
-- `--targetsize INTEGER` - Target size for the memory cluster scale config, use 0 to deactivate
+- `--targetsize INTEGER` - GMC scaling target. Defaults to 18. Use 0 to omit the scale config.
 - `--minimum-gmc-size INTEGER` - Only use GPU memory fabrics with at least this many `AVAILABLE` hosts
 
 **Examples:**
@@ -81,7 +123,7 @@ Usage: mgmt clusters create [OPTIONS]
 mgmt clusters create --count 3 --cluster mycluster --instancetype BM.Standard.E3.128
 
 # Create a GPU cluster with memory fabric
-mgmt clusters create --count 2 --cluster mycluster --instancetype BM.GPU.GB200.4 --fabric ocid1.fabric.oc1..xxxx --targetsize 18 --names node01,node02
+mgmt clusters create --count 2 --cluster mycluster --instancetype BM.GPU.GB200.4 --fabric ocid1.fabric.oc1..xxxx --targetsize 18
 
 # Create a GPU cluster across every unused available GPU memory fabric
 mgmt clusters create --cluster mycluster --instancetype BM.GPU.GB300.4 --all --targetsize 18
@@ -120,7 +162,7 @@ mgmt clusters add node --count 2 --memorycluster ocid1.computegpumemorycluster.o
 
 ### clusters add memory-fabric
 
-Add nodes to a memory fabric.
+Create a GMC on each selected GMF in an existing cluster.
 
 ```bash
 Usage: mgmt clusters add memory-fabric [OPTIONS]
@@ -137,7 +179,7 @@ Usage: mgmt clusters add memory-fabric [OPTIONS]
 - `--memorycluster TEXT` - Name for the memory cluster
 - `--computeclusterocid TEXT` - OCID of the compute cluster when adding memory cluster to existing compute cluster
 - `--instancetype TEXT` - Instance type for the nodes; uses one from the existing node if not specified
-- `--targetsize INTEGER` - Target size for the memory cluster, default to 18 if tenancy is whitelisted, use 0 to deactivate
+- `--targetsize INTEGER` - GMC scaling target. Defaults to 18. Use 0 to omit the scale config.
 - `--minimum-gmc-size INTEGER` - Only use GPU memory fabrics with at least this many `AVAILABLE` hosts
 
 **Example:**
@@ -221,7 +263,8 @@ Usage: mgmt configurations [OPTIONS] COMMAND [ARGS]...
 - `create` - Create Configuration
 - `delete` - Delete Configuration
 - `get` - Get information about the configuration
-- `list` - List Configuration based on role, partition, or shape
+- `list` - List configurations with shared output options
+- `export` - Export an importable queues document
 - `update` - Update Configuration
 
 ### configurations create from-file
@@ -268,6 +311,7 @@ Usage: mgmt configurations get [OPTIONS]
 
 **Options:**
 - `--name TEXT` - Get configuration name [required]
+- [Shared table output options](#shared-table-output), defaulting to all-column detail output
 
 ### configurations list
 
@@ -278,11 +322,27 @@ Usage: mgmt configurations list [OPTIONS]
 ```
 
 **Options:**
-- `--format [tabular|json|yaml]` - Output format [default: tabular]
-- `--output_file TEXT` - Name of the output file
+- [Shared table output options](#shared-table-output)
 - `--partition TEXT` - Get all configurations in that defined partition
 - `--role [compute|login|all]` - Get all configurations for compute or login [default: all]
 - `--shape TEXT` - Get all configurations with a particular shape
+
+### configurations export
+
+Export configurations as an importable `queues` document. The role, partition,
+and shape selectors are the same as for `configurations list`.
+
+```bash
+mgmt configurations export --format yaml --output_file configurations.yaml
+mgmt configurations create from-file --file configurations.yaml
+```
+
+**Options:**
+- `--format [yaml|json]` - Export format [default: yaml]
+- `--output_file FILE` - Export destination [default: stdout]
+- `--partition TEXT` - Select this partition
+- `--role [compute|login|all]` - Select this role [default: all]
+- `--shape TEXT` - Select this shape
 
 ### configurations update
 
@@ -443,9 +503,12 @@ Usage: mgmt fabrics list [OPTIONS]
 ```
 
 **Options:**
-- `--full` - Get full information about the node
+- [Shared table output options](#shared-table-output)
+- `--full` - Print the replacement command, `mgmt fabrics list --columns ALL --format node`, and exit without listing fabrics
 - `--rack-state [AVAILABLE|UNAVAILABLE|OCCUPIED]` - Only show fabrics with racks in this state
 - `--filter [AVAILABLE|UNAVAILABLE|OCCUPIED]` - Alias for `--rack-state`
+
+Use `--columns ALL --format node` to display every field in a detail table.
 
 ---
 
@@ -497,7 +560,7 @@ Usage: mgmt images list [OPTIONS]
 ```
 
 **Options:**
-- `--format [tabular|json|yaml]` - Output format [default: tabular]
+- [Shared table output options](#shared-table-output)
 - `--used` - Only show currently used images [default: False]
 - `--compartment TEXT` - Specify compartment OCID if not controller compartment
 
@@ -608,7 +671,8 @@ Usage: mgmt nodes [OPTIONS] COMMAND [ARGS]...
 - `delete-dns-entry` - Delete a DNS A record by hostname
 - `get` - Get information about nodes
 - `healthchecks` - Tag nodes as unhealthy
-- `list` - List nodes with various filters and formats
+- `list` - List nodes with shared output options
+- `topology` - Display the RDMA topology tree
 - `reboot` - Reboot one or more nodes
 - `reconfigure` - Rerun the cloud-init script on the nodes
 - `tag` - Tag nodes as unhealthy
@@ -707,7 +771,7 @@ Usage: mgmt nodes get [OPTIONS] COMMAND [ARGS]...
 - `serials` - Get information about a node by serial number
 
 **Common Options:**
-- `--format [node|csv|json]` - Output format [default: node]
+- [Shared table output options](#shared-table-output), defaulting to all-column detail output
 
 ### nodes healthchecks
 
@@ -738,29 +802,32 @@ maintenance event with the latest healthcheck recommendation. Active maintenance
 takes precedence over a previous `Healthy` result; a completed event requires a
 new healthcheck before the assessment returns to the healthcheck result. This is
 a display summary only. Select it explicitly with `--columns hostname,assessment`.
-`nodes get`, default JSON/CSV output, and raw `--columns` fields retain the
-underlying values and timestamps.
+The default columns, including `assessment`, are consistent across formats.
+Use `--columns ALL` or select raw fields explicitly to include the underlying
+healthcheck values and maintenance timestamps.
 
 ```bash
 Usage: mgmt nodes list [OPTIONS]
 ```
 
 **Options:**
-- `--one-line` - Share the hostnames list in one line (or compact output with --json)
-- `--cluster TEXT` - List nodes that are part of named cluster
-- `--memory-cluster TEXT` - List nodes that are part of named memory cluster
-- `--style [lines|box|none]` - Table style for tabular output [default: box]
-- `--format [tabular|node|csv|json]` - Output format [default: tabular]
-- `--width INTEGER` - Width of output [default: detect from terminal or COLUMNS env var]
-- `--columns TEXT` - Comma separated list of fields to display. Also accepts ALL, DEFAULT, SIMPLE (all single-line fields), HC (all healthcheck fields + simple fields), or LIST (to list field names and exit)
-- `--no-header` - Do not include header in tabular/csv formats
-- `--fields TEXT` - Add a list of fields to filter, Example: role=compute,status=running
+- [Shared table output options](#shared-table-output)
+- `--one-line` - Compact hostname ranges on one line
+- `--topology [compact|status|full]` - Print the replacement command, `mgmt nodes topology --mode MODE`, and exit without listing nodes; the mode defaults to `compact`
+- `--nodes TEXT` - Comma-separated node identifiers, including Slurm ranges
+- `--cluster CLUSTER` - Select nodes in this cluster
+- `--memory-cluster MEMORY_CLUSTER` - Select nodes in this memory cluster
+- `--fields FIELD=VALUE,...` - Filter nodes by field=value pairs
+- `--terminated` - Select terminated nodes instead of active nodes
+- `--terminated_delay MINUTES` - Select nodes terminated in the last N minutes
+
+You can combine `--nodes` with cluster or field filters to narrow the results.
 
 **Examples:**
 
 ```bash
-# List all nodes in a cluster
-mgmt nodes list --cluster mycluster
+# List nodes from a Slurm range within a cluster
+mgmt nodes list --nodes 'node[01-08]' --cluster mycluster
 
 # Lists all node hostnames in a boxed table format without headers, using a fixed width of 30
 mgmt nodes list --columns hostname --style box --no-header --width 30
@@ -768,6 +835,20 @@ mgmt nodes list --columns hostname --style box --no-header --width 30
 # Lists all compute nodes in a json format with all fields
 mgmt nodes list --format json --columns all --fields role=compute
 ```
+
+### nodes topology
+
+Display a topology tree using the same selectors as `nodes list`.
+
+```bash
+mgmt nodes topology --cluster mycluster
+mgmt nodes topology --fields role=compute --mode status
+mgmt nodes topology --mode full
+```
+
+`--mode compact` (the default) shows host ranges; `status` adds host-state
+counts; `full` shows individual nodes and available host slots. Status and full
+modes query the Host API. VM nodes appear under a separate branch.
 
 ### nodes reboot
 
@@ -855,15 +936,26 @@ Usage: mgmt nodes tag [OPTIONS]
 
 ### nodes tag-and-terminate
 
-Tag and Terminate nodes.
+Tag nodes with `ComputeInstanceHostActions.CustomerReportedHostStatus=unhealthy`
+before marking them terminating in the management database and terminating them.
+If tagging fails, the affected node is left unchanged in the database and is not
+terminated. Other selected nodes are still processed, and the command exits
+non-zero if any node could not be tagged. Ensure the tag namespace/tag exists
+and the controller has the required IAM permissions and tenancy whitelisting.
 
 ```bash
 Usage: mgmt nodes tag-and-terminate [OPTIONS]
 ```
 
 **Options:**
+- `--force` - Bypass the host-status-tag prerequisite if tagging fails; may terminate an untagged node. Tagging is still attempted. This override is non-interactive and does not allow terminating the controller.
 - `--nodes TEXT` - Comma separated list of nodes (IP Addresses, hostnames, OCID's, serials or oci names)
 - `--fields TEXT` - Fields to filter nodes (e.g., role=compute,status=running)
+- `--preserve-boot-volume` - Preserve each node's boot volume after termination [default: disabled]
+
+```bash
+mgmt nodes tag-and-terminate --nodes node1 --preserve-boot-volume
+```
 
 ### nodes terminate
 
@@ -876,6 +968,15 @@ Usage: mgmt nodes terminate [OPTIONS]
 **Options:**
 - `--nodes TEXT` - Comma separated list of nodes (IP Addresses, hostnames, OCID's, serials or oci names)
 - `--fields TEXT` - Fields to filter nodes (e.g., role=compute,status=running)
+- `--compute-local-block-id TEXT` - Select nodes by local block (`rail_id`); aliases: `--local-block-id`, `--local-block`, `--localblock`
+- `--force` - Allow local-block selection to terminate nodes in GPU memory clusters; does not override controller protection
+- `--preserve-boot-volume` - Preserve each node's boot volume after termination [default: disabled]
+
+```bash
+mgmt nodes terminate --nodes node1 --preserve-boot-volume
+```
+
+With `--preserve-boot-volume`, `mgmt nodes terminate` and `mgmt nodes tag-and-terminate` retain the original boot volume and log its OCID. Omitting the flag retains existing behavior.
 
 ---
 
@@ -909,7 +1010,10 @@ rechecks OCI events before acting.
 Usage: mgmt recommendations list [OPTIONS]
 ```
 
+Each nonempty recommendation group has its own table or JSON/YAML/CSV block.
+
 **Options:**
+- [Shared table output options](#shared-table-output)
 - `--healthcheck` - Only show the Healthcheck Recommendations
 - `--unreachable` - Only show the unreachable nodes
 - `--unconfigured` - Only show the nodes failing to start
@@ -918,10 +1022,15 @@ Usage: mgmt recommendations list [OPTIONS]
 
 ### recommendations run
 
-Run the selected recommendations. `--nodes` scopes every action category,
-including reconfiguration. `--dry-run` shows actions and skip reasons without
-changing nodes or OCI resources. Before acting, the command verifies OCI events;
-if that lookup fails, it stops rather than assuming there is no maintenance.
+Run recommendations across all eligible nodes by default. Use either
+`--nodes` or `--fields` to limit every action category, including reconfiguration.
+`--dry-run` shows actions and skip reasons without changing nodes or OCI resources.
+The command verifies OCI events before acting and stops if the initial lookup fails.
+Termination also requires a successful host-status tag update. Nodes whose
+tagging fails are skipped while other actions continue, and the command exits
+non-zero. To explicitly bypass this prerequisite for selected nodes, use
+`mgmt nodes tag-and-terminate --force --nodes <nodes>`; those nodes may be
+terminated without the host-status tag.
 
 ```bash
 Usage: mgmt recommendations run [OPTIONS]
@@ -929,6 +1038,7 @@ Usage: mgmt recommendations run [OPTIONS]
 
 **Options:**
 - `--nodes TEXT` - Comma separated list of nodes (IP Addresses, hostnames, OCID's, serials or oci names)
+- `--fields FIELD=VALUE,...` - Filter nodes by field=value pairs
 - `--healthcheck`
 - `--unreachable` - Get full information about the nodes
 - `--unconfigured` - Get full information about the nodes
@@ -1069,7 +1179,7 @@ The command prints two sections:
    - `initial_configure.log` latest attempt completed with no failed task (tail-scanned for ansible failures and the completion marker; skipped when the log is absent)
    - Disk usage on `/` below 90%
    - `/config` mounted from FSS
-   - `/home` mounted from FSS (`shared_home=fss` with `add_nfs`) or exported by the controller (`shared_home=nfs`); skipped when `/home` is not shared
+   - `/home` mounted from FSS (`shared_home=fss` with `home_fss_id` or `add_nfs`) or exported by the controller (`shared_home=nfs`); skipped when `/home` is not shared
    - `slapd` and `sssd` running when `ldap` is enabled
    - Backup controller reachable over ssh with its services running and its munge key matching the controller, when configured
    - `mgmt.timer` enabled and active, and `mgmt.service` last run successful

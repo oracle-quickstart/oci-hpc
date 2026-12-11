@@ -52,7 +52,7 @@
 
 - name: Wait for munge key
   ansible.builtin.wait_for:
-    path: /config/key/munge.key
+    path: /config/etc/keys/munge.key
     state: present
     timeout: 300
     sleep: 30
@@ -62,7 +62,7 @@
 - name: Copy munge key
   become: true
   ansible.builtin.copy:
-    src: /config/key/munge.key
+    src: /config/etc/keys/munge.key
     dest: /etc/munge/munge.key
     owner: munge
     group: munge

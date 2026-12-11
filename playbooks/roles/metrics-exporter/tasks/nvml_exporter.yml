@@ -45,13 +45,6 @@
   failed_when: false
   when: metrics_exporter_nvidia_gpu_node | bool
 
-- name: Install mysql-connector-python for NVML exporter without Ansible pip module
-  become: true
-  ansible.builtin.command:
-    cmd: "{{ venv_path }}/bin/python3 -m pip install mysql-connector-python"
-  register: metrics_exporter_mysql_connector_install
-  changed_when: "'Successfully installed' in metrics_exporter_mysql_connector_install.stdout"
-
 - name: Ensure metrics exporter install directory exists
   become: true
   ansible.builtin.file:

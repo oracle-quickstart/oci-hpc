@@ -90,6 +90,11 @@ locals {
       "Allow dynamic-group %s to use tag-namespaces in tenancy",
       "Allow dynamic-group %s to manage compute-bare-metal-hosts in tenancy",
     ],
+    var.cluster_monitoring ? [
+      "Allow dynamic-group %s to {FIRMWARE_BUNDLE_INSPECT, FIRMWARE_BUNDLE_READ} in tenancy",
+      "Allow dynamic-group %s to read compute-host-groups in tenancy",
+      "Allow dynamic-group %s to read instance-family in tenancy",
+    ] : [],
     local.gpu_memory_shape ? [
       "Allow dynamic-group %s to read compute-gpu-memory-fabrics in tenancy",
     ] : []
@@ -97,6 +102,9 @@ locals {
 
   tenancy_policy_statements = concat(
     [for rule in local.tenancy_dynamic_group_rule_templates : format(rule, local.policy_group_ref)],
+    var.is_gov_cloud ? [] : [
+      "Allow any-user to read objects in tenancy where all {request.principal.type = 'fnapp', request.principal.compartment.id = target.compartment.id}",
+    ],
     var.ingest_oci_metrics ? [
       "Allow any-user to read metrics in tenancy where all {request.principal.type = 'serviceconnector', request.principal.compartment.id = '${var.targetCompartment}'}",
       "Allow any-user to use stream-push in compartment id ${var.targetCompartment} where all {request.principal.type='serviceconnector', request.principal.compartment.id='${var.targetCompartment}'}",

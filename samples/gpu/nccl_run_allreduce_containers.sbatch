@@ -80,6 +80,7 @@ export NCCL_SOCKET_IFNAME=eth0
 
 # default for BM.GPU.H100.8, BM.GPU.H200.8, BM.GPU.B200.8, BM.GPU.B300.8, BM.GPU.B300.HS.8
 var_NCCL_IB_QPS_PER_CONNECTION=1
+var_NCCL_IB_TC=41
 NCCL_ADAPTIVE_ROUTING_ARGS=()
 
 if [ "$shape" == "BM.GPU.B4.8" ] || [ "$shape" == "BM.GPU.A100-v2.8" ]
@@ -99,9 +100,10 @@ then
 elif { [ "$shape" == "BM.GPU.B300.8" ] || [ "$shape" == "BM.GPU.B300.HS.8" ]; } && [ "$rdma_planes" -gt 1 ]
 then
   var_NCCL_IB_HCA="=rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3,rdma_vf_rail4,rdma_vf_rail5,rdma_vf_rail6,rdma_vf_rail7"
-  var_NCCL_TOPO_FILE="/opt/oci-hpc/healthchecks/B300MP.xml"
+  var_NCCL_TOPO_FILE="/opt/oci-hpc/tools/healthchecks/share/B300MP.xml"
   var_NCCL_IB_QPS_PER_CONNECTION=4
   NCCL_ADAPTIVE_ROUTING_ARGS=(NCCL_IB_ADAPTIVE_ROUTING=1)
+  var_NCCL_IB_TC=96
 elif [ "$shape" == "BM.GPU.B300.8" ] || [ "$shape" == "BM.GPU.B300.HS.8" ]
 then
   var_NCCL_IB_HCA="=mlx5_0,mlx5_1,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12,mlx5_13,mlx5_14,mlx5_16,mlx5_17,mlx5_18,mlx5_19,mlx5_20,mlx5_21"
@@ -131,7 +133,7 @@ then
          NCCL_IB_QPS_PER_CONNECTION="$var_NCCL_IB_QPS_PER_CONNECTION" \
          NCCL_IB_GID_INDEX=3 \
          NCCL_ALGO=Ring \
-         NCCL_IB_HCA="${var_NCCL_IB_HCA}" 
+         NCCL_IB_HCA="${var_NCCL_IB_HCA}"
 
 elif [ "$shape" == "BM.GPU.H100.8" ] || [ "$shape" == "BM.GPU.H200.8" ] || [ "$shape" == "BM.GPU.B200.8" ] || [ "$shape" == "BM.GPU.B300.8" ] || [ "$shape" == "BM.GPU.B300.HS.8" ] || [ "$shape" == "BM.GPU.RTXPRO.8" ]
 then
@@ -141,7 +143,7 @@ then
          NCCL_IB_QPS_PER_CONNECTION="$var_NCCL_IB_QPS_PER_CONNECTION" \
          "${NCCL_ADAPTIVE_ROUTING_ARGS[@]}" \
          NCCL_IB_GID_INDEX=3 \
-         NCCL_IB_TC=41 \
+         NCCL_IB_TC="$var_NCCL_IB_TC" \
          NCCL_IB_SL=0 \
          NCCL_IB_TIMEOUT=22 \
          NCCL_IGNORE_CPU_AFFINITY=1 \
@@ -175,7 +177,7 @@ export NCCL_IB_HCA=rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3 \
   NCCL_IB_ADAPTIVE_ROUTING=1 \
   NCCL_IB_SPLIT_DATA_ON_QPS=0 \
   NCCL_IB_QPS_PER_CONNECTION="$var_NCCL_IB_QPS_PER_CONNECTION" \
-  NCCL_TOPO_FILE=${NCCL_TOPO_FILE:-/opt/oci-hpc/healthchecks/GB300MP.xml}
+  NCCL_TOPO_FILE=${NCCL_TOPO_FILE:-/opt/oci-hpc/tools/healthchecks/share/GB300MP.xml}
 
 elif [[ "$shape" == "BM.GPU.GB200-v3.4" ]] || { [[ "$shape" == "BM.GPU.GB300.4" ]] && [[ "$rdma_planes" -le 1 ]]; }
 then
@@ -197,7 +199,6 @@ export NCCL_DEBUG=WARN \
 fi
 
 env | grep "SLURMD_NODENAME="
-USER=`whoami`
 
 # Pull with, for example:
 # ENROOT_MAX_PROCESSORS=64
@@ -220,6 +221,18 @@ export PMIX_MCA_gds=hash
 
 # Pyxis otherwise gives existing container-image variables precedence.
 container_env=$(compgen -e | grep -E '^(NCCL_|OMPI_MCA_|PMIX_MCA_)' | paste -sd, -)
+
+# Pyxis uses the same bind mounts on every node in the job step.
+if cache_user=$(id -un); then
+    cache_dir="/mnt/localdisk/$cache_user/cu_jit_cache"
+    if srun --mpi=none --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
+        bash -c 'mountpoint -q /mnt/localdisk && mkdir -p -m 700 -- "$1" && [[ -w "$1" && -x "$1" ]]' \
+        bash "$cache_dir" 2>/dev/null; then
+        CONTAINER_MOUNTS+=",$cache_dir:$cache_dir"
+        export CUDA_CACHE_PATH="$cache_dir"
+        container_env+=",CUDA_CACHE_PATH"
+    fi
+fi
 
 srun --mpi=pmix --gpus-per-node=$SLURM_GPUS_PER_NODE \
      --cpu-bind=ldoms \

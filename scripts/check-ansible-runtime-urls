@@ -56,7 +56,7 @@ class Result:
 PLATFORMS = (
     Platform("Ubuntu", "22.04", ("x86_64", "aarch64")),
     Platform("Ubuntu", "24.04", ("x86_64", "aarch64")),
-    Platform("Oracle", "8.10", ("x86_64",)),
+    Platform("Ubuntu", "26.04", ("x86_64", "aarch64")),
     Platform("Oracle", "9.6", ("x86_64",)),
 )
 USER_AGENT = "oci-hpc-runtime-url-check/1.0"

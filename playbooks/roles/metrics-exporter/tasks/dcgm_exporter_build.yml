@@ -1,0 +1,139 @@
+---
+# Build the selected release when its package is missing, fails, or repair requests it.
+- name: Cache the paired exporter source
+  ansible.builtin.include_role:
+    name: safe_cache
+  vars:
+    safe_cache_url: "{{ dcgm_exporter_release.tarball_url }}"
+    safe_cache_dest: "{{ dcgm_exporter_source_tarball_path }}"
+
+# Keep compilation on local disk; publish only the verified binary.
+- name: Create a local exporter build directory
+  ansible.builtin.tempfile:
+    state: directory
+    path: /var/tmp
+    prefix: dcgm-exporter-
+  register: dcgm_exporter_build_directory
+
+- name: Build and publish the paired exporter
+  block:
+    - name: Set the local exporter build path
+      ansible.builtin.set_fact:
+        dcgm_exporter_build_path: "{{ dcgm_exporter_build_directory.path }}"
+
+    - name: Ensure the source directory exists
+      ansible.builtin.file:
+        path: "{{ dcgm_exporter_build_path }}/source"
+        state: directory
+        mode: "0755"
+
+    - name: Extract the paired exporter source
+      ansible.builtin.unarchive:
+        src: "{{ dcgm_exporter_source_tarball_path }}"
+        dest: "{{ dcgm_exporter_build_path }}/source"
+        extra_opts:
+          - "--strip-components=1"
+        remote_src: true
+
+    - name: Read the exporter's Go requirements
+      ansible.builtin.slurp:
+        src: "{{ dcgm_exporter_build_path }}/source/go.mod"
+      register: dcgm_exporter_go_mod
+
+    - name: Parse the exporter's Go requirements
+      ansible.builtin.set_fact:
+        dcgm_exporter_go_required: >-
+          {{ (dcgm_exporter_go_mod.content | b64decode
+              | regex_findall('(?m)^go\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$')
+              | first | default('', true)) }}
+        dcgm_exporter_go_toolchain: >-
+          {{ (dcgm_exporter_go_mod.content | b64decode
+              | regex_findall('(?m)^toolchain\s+go([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$')
+              | first | default('', true)) }}
+
+    - name: Require a readable Go version in the selected source
+      ansible.builtin.assert:
+        that:
+          - dcgm_exporter_go_required | length > 0
+        fail_msg: "The selected dcgm-exporter source has no readable go directive."
+
+    - name: Start with the version-owned Go minimum
+      ansible.builtin.set_fact:
+        dcgm_exporter_go_version: "{{ ansible_facts['oci_versions'].metrics_exporter.go.version }}"
+
+    - name: Raise Go to the source minimum when needed
+      ansible.builtin.set_fact:
+        dcgm_exporter_go_version: >-
+          {{ dcgm_exporter_go_required ~ ('.0' if dcgm_exporter_go_required is match('^[0-9]+\.[0-9]+$') else '') }}
+      when: dcgm_exporter_go_required is version(dcgm_exporter_go_version, '>')
+
+    - name: Raise Go to the source toolchain when needed
+      ansible.builtin.set_fact:
+        dcgm_exporter_go_version: >-
+          {{ dcgm_exporter_go_toolchain ~ ('.0' if dcgm_exporter_go_toolchain is match('^[0-9]+\.[0-9]+$') else '') }}
+      when:
+        - dcgm_exporter_go_toolchain | length > 0
+        - dcgm_exporter_go_toolchain is version(dcgm_exporter_go_version, '>')
+
+    - name: Set versioned Go download and cache paths
+      ansible.builtin.set_fact:
+        dcgm_exporter_go_url: >-
+          {{ ansible_facts['oci_versions'].metrics_exporter.go.url
+             | replace('go' ~ ansible_facts['oci_versions'].metrics_exporter.go.version ~ '.linux-',
+                       'go' ~ dcgm_exporter_go_version ~ '.linux-') }}
+        dcgm_exporter_go_cache: >-
+          {{ ansible_facts['oci_versions'].metrics_exporter.go.cache
+             | replace('go' ~ ansible_facts['oci_versions'].metrics_exporter.go.version ~ '.linux-',
+                       'go' ~ dcgm_exporter_go_version ~ '.linux-') }}
+
+    - name: Install exporter build dependencies
+      become: true
+      ansible.builtin.package:
+        name: "{{ dependencies }}"
+        state: present
+
+    - name: Cache the selected Go toolchain
+      ansible.builtin.include_role:
+        name: safe_cache
+      vars:
+        safe_cache_url: "{{ dcgm_exporter_go_url }}"
+        safe_cache_dest: "{{ dcgm_exporter_go_cache }}"
+
+    - name: Unpack Go in the local build directory
+      ansible.builtin.unarchive:
+        src: "{{ dcgm_exporter_go_cache }}"
+        dest: "{{ dcgm_exporter_build_path }}"
+        remote_src: true
+
+    - name: Build with the selected local Go toolchain
+      ansible.builtin.command: make binary
+      args:
+        chdir: "{{ dcgm_exporter_build_path }}/source"
+      environment:
+        PATH: "{{ dcgm_exporter_build_path }}/go/bin:{{ ansible_facts['env']['PATH'] }}"
+        GOTOOLCHAIN: local
+      changed_when: true
+
+    - name: Verify the newly built exporter
+      ansible.builtin.command: "{{ dcgm_exporter_build_path }}/source/cmd/dcgm-exporter/dcgm-exporter --version"
+      register: dcgm_exporter_owner_build_version
+      changed_when: false
+
+    - name: Require the selected exporter version before publishing
+      ansible.builtin.assert:
+        that:
+          - dcgm_exporter_owner_build_version.stdout is search(dcgm_exporter_version_pattern)
+        fail_msg: "Built dcgm-exporter does not report {{ dcgm_exporter_release_tag }}."
+
+    - name: Publish the verified exporter to the shared cache
+      ansible.builtin.copy:
+        src: "{{ dcgm_exporter_build_path }}/source/cmd/dcgm-exporter/dcgm-exporter"
+        dest: "{{ dcgm_exporter_cached_binary_path }}"
+        remote_src: true
+        mode: "0755"
+        unsafe_writes: false
+  always:
+    - name: Remove the local exporter build directory
+      ansible.builtin.file:
+        path: "{{ dcgm_exporter_build_directory.path }}"
+        state: absent

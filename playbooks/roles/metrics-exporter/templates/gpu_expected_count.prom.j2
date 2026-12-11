@@ -1,0 +1,3 @@
+# HELP gpu_expected_count Physical GPUs expected from the provisioned instance shape
+# TYPE gpu_expected_count gauge
+gpu_expected_count{instance_shape="{{ shape }}"} {{ shape.split('.')[-1] | int }}

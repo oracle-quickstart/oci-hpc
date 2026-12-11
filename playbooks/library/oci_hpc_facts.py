@@ -22,7 +22,7 @@ INVENTORY_PATH = Path("/config/playbooks/inventory")
 
 GENERIC_ARCHITECTURE = "noarch"
 SUPPORTED_ARCHITECTURES = ("x86_64", "aarch64")
-OS_KEYS = ("default", "ubuntu", "ubuntu22", "ubuntu24", "oraclelinux", "oraclelinux8", "oraclelinux9")
+OS_KEYS = ("default", "ubuntu", "ubuntu22", "ubuntu24", "ubuntu26", "oraclelinux", "oraclelinux9")
 
 KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 

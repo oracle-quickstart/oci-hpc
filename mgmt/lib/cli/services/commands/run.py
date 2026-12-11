@@ -4,7 +4,8 @@ from lib.cli import completion
 from lib.auto_add import auto_add_available_nodes
 from lib.database import get_all_nodes, get_nodes_by_any, db_update_node,get_controller_node, get_all_nodes_to_configure, db_move_terminated_node, get_nodes_by_active_hc_expired, get_nodes_by_multi_node_hc_expired, get_nodes_for_initial_multi_node_check, get_nodes_validated
 from lib.functions import get_updates_based_on_url, run_ansible, scan_host_api_logic, get_slurm_state, append_to_healthchecks, run_multi_node_active_hc, run_active_hc, remove_nodes_from_reservation, rescan_vcns_from_inventory, process_instance_maintenance_events, current_utc_time as get_current_utc_time
-from lib.ociwrap import oci_scan_queue_and_update_db
+from lib.ociwrap import oci_scan_queue_and_update_db, termination_is_confirmed
+from lib.cli.recommendations.commands.recom import run as run_recommendations
 from lib.logger import logger
 import socket
 from datetime import timedelta
@@ -77,8 +78,8 @@ def ansible_logic():
             for node in nodes_configuring:
                 db_update_node(node,controller_status="configured")
             for node in nodes_terminating:
-                logger.info(f"There are {len(nodes_terminating)} nodes terminating that will be moved")
-                db_move_terminated_node(node)
+                if termination_is_confirmed(node):
+                    db_move_terminated_node(node)
     else:
         logger.info("No nodes to configure")
 
@@ -115,7 +116,8 @@ def multi_node_hc_logic(multi_nodes_healthchecks_frequency):
         if nodes_healthy_resv:
             healthy_index=index % len(nodes_healthy_resv)
             run_multi_node_active_hc([node,nodes_healthy_resv[healthy_index]],reservation_id=node.slurm_reservation)
-    if nodes_healthy_resv:
+    # A reserved job cannot use a peer outside InitialValidation.
+    if len(nodes_healthy_resv) > 1:
         if len(nodes_healthy_resv) % 2 == 0:
             logger.debug(len(nodes_healthy_resv)/2)
             number_pairs=int(len(nodes_healthy_resv)/2)
@@ -128,10 +130,12 @@ def multi_node_hc_logic(multi_nodes_healthchecks_frequency):
             logger.debug(number_pairs)
             for i in range(number_pairs):
                 run_multi_node_active_hc([nodes_healthy_resv[2*i],nodes_healthy_resv[2*i+1]],reservation_id=nodes_healthy_resv[2*i].slurm_reservation)
-            run_multi_node_active_hc([nodes_healthy_resv[-1]],reservation_id=nodes_healthy_resv[-1].slurm_reservation)
+            run_multi_node_active_hc([nodes_healthy_resv[-1],nodes_healthy_resv[0]],reservation_id=nodes_healthy_resv[-1].slurm_reservation)
+    elif nodes_healthy_resv and not nodes_potentially_bad_resv:
+        logger.debug("Skipping initial multi-node healthcheck: no eligible peer in InitialValidation")
     
-def validated_nodes_logic():
-    validated_nodes =get_nodes_validated()
+def validated_nodes_logic(active_single_checks, active_multi_checks):
+    validated_nodes = get_nodes_validated(active_single_checks, active_multi_checks)
     logger.debug(f"Count after validated nodes: {len(validated_nodes)}")
     if validated_nodes:
         remove_nodes_from_reservation(validated_nodes)
@@ -183,6 +187,7 @@ def scan_host_api():
 @click.option('--http_port', type=int, required=False, default=9876, help='Specify HTTP Port.')
 def all(cfg, http_port):
     """Run full workflow: scan queue, update metadata, run ansible and update nodes in case of success."""
+    run_recommendations_this_cycle = cfg["run_recommendations"] and get_current_utc_time().minute % 60 == 0
     scan_queue_logic()
 
     if cfg.get("manage_hosts", False) and get_current_utc_time().minute % 10 == 1:
@@ -203,11 +208,13 @@ def all(cfg, http_port):
     if cfg["active_healthchecks"]:
         logger.debug("Running active healthcheck")
         active_hc_logic(cfg["active_healthchecks_frequency"])
-    if cfg["multi_nodes_healthchecks"]:
+    if cfg["active_healthchecks"] and cfg["multi_nodes_healthchecks"]:
         logger.debug("Running multi node healthcheck")
         multi_node_hc_logic(cfg["multi_nodes_healthchecks_frequency"])
     logger.debug("Running validated nodes logic")
-    validated_nodes_logic()
+    validated_nodes_logic(cfg["active_healthchecks"], cfg["multi_nodes_healthchecks"])
+    if run_recommendations_this_cycle:
+        click.get_current_context().invoke(run_recommendations)
 
 @run.command()
 @click.pass_obj
@@ -222,6 +229,7 @@ def multi_node_hc(cfg):
     multi_node_hc_logic(cfg["multi_nodes_healthchecks_frequency"])
 
 @run.command()
-def validated_nodes():
+@click.pass_obj
+def validated_nodes(cfg):
     """Remove the reservation on the validated node."""
-    validated_nodes_logic()
+    validated_nodes_logic(cfg["active_healthchecks"], cfg["multi_nodes_healthchecks"])

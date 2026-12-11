@@ -72,13 +72,10 @@ variableGroups:
     variables:
       - ${prechecks}
       - ${is_gov_cloud}
-      - ${use_OCI_generated_container}
-      - ${login_to_ocir_using_default_domain}
-      - ${custom_domain_ocid_to_authenticate_to_ocir}
-      - ${use_existing_auth_token}
-      - ${auth_token}
-      - ${use_existing_registry}
-      - ${registry_id}
+      - ${gov_ocir_username}
+      - ${gov_ocir_auth_token}
+      - ${function_shape}
+      - ${download_function_archive}
 
   - title: "Identity"
     variables:
@@ -201,12 +198,11 @@ variableGroups:
       - ${create_fss}
       - ${mount_target_count}
       - ${nfs_target_path}
-      - ${nfs_source_IP}
+      - ${nfs_source_host}
       - ${nfs_source_path}
       - ${nfs_options}
       - ${fss_compartment}
       - ${fss_ad}
-      - ${compute_node_ssh_key}
 
   - title: "Storage options: Local Storage (NVMe)"
     variables:
@@ -221,6 +217,7 @@ variableGroups:
   - title: "Storage options: General"
     variables:
       - ${shared_home}
+      - ${home_fss_id}
 
   - title: "Network options"
     variables:
@@ -286,11 +283,13 @@ variableGroups:
       - ${controller_boot_volume_backup_time_zone}
       - ${controller_boot_volume_backup_type}
       - ${nfs_list_of_mount_target_IPs}
-      - ${OCI_generated_container_namespace}
-      - ${OCI_generated_container_name}
-      - ${container_version}
       - ${wildcard_dns_domain}
       - ${rdma_subnet}
+      - ${function_archive_sha256}
+      - ${function_archive_par_url}
+      - ${function_archive_par2_url}
+      - ${functions_runtime_name}
+      - ${gov_function_source_image}
     visible: false
 
 variables:
@@ -564,7 +563,7 @@ variables:
 
   controller_image_ocid:
     title: "Custom Image"
-    description: "Custom (imported) image for management nodes. Supported operating systems are Oracle Linux 8, Oracle Linux 9, Ubuntu 22.04, and Ubuntu 24.04. Oracle Linux 8 is deprecated and will be phased out in a future release."
+    description: "Custom (imported) image for management nodes. Supported operating systems are Oracle Linux 9, Ubuntu 22.04, Ubuntu 24.04, and Ubuntu 26.04. Oracle Linux 8 is no longer supported."
     type: oci:core:image:id
     dependsOn:
       compartmentId: ${controller_image_compartment}
@@ -576,7 +575,7 @@ variables:
 
   controller_image_uri:
     title: "Image URI"
-    description: "URI, including an Object Storage pre-authenticated request (PAR), to import an image for management nodes."
+    description: "URI, including an Object Storage pre-authenticated request (PAR), to import an image for management nodes. Supported operating systems are Oracle Linux 9, Ubuntu 22.04, and Ubuntu 24.04. Oracle Linux 8 is no longer supported."
     type: string
     pattern: "^(http|https)://.+"
     required: true
@@ -595,7 +594,7 @@ variables:
   shared_home:
     type: enum
     title: "Shared /home folder"
-    description": "Cluster /home folder can be shared across the nodes, either from the controller (NFS) or from the File Storage Service (FSS). To use FSS, make sure you created one or added NFS mount information."
+    description: "Share /home from the controller (NFS) or File Storage Service (FSS). For FSS, supply a HOME filesystem OCID or configure the File Storage settings."
     visible: true
     enum:
       - "none"
@@ -603,31 +602,23 @@ variables:
       - "fss"
     default: "nfs"
 
+  home_fss_id:
+    type: string
+    title: "Existing HOME filesystem OCID"
+    description: "Mount this filesystem's root at /home through the cluster's mount target. It must be in the cluster Availability Domain. Leave empty to use the File Storage settings."
+    default: ""
+    pattern: "^$|^ocid1\\.filesystem\\..+$"
+    visible:
+      eq:
+        - ${shared_home}
+        - "fss"
+
   create_bucket:
     type: boolean
     title: Create object storage bucket
     description: Checking this option will create a new bucket in the cluster compartment and mount it on the controller as a filesystem. A dedicated Customer Secret Key will be created.
     visible: true
     default: false
-
-  compute_node_ssh_key:
-    type: oci:core:ssh:publickey
-    title: "Public SSH key of the compute nodes"
-    description: "Public SSH key of the compute nodes. If re-using an existing FSS/NFS as /home, the public key must match the default private in the ~/.ssh directory."
-    visible:
-      and:
-        - ${add_nfs}
-        - or:
-          - eq:
-            - ${shared_home}
-            - "nfs"
-          - eq:
-            - ${shared_home}
-            - "fss"
-        - not:
-          - eq:
-            - ${create_fss}
-            - "new"
 
   rdma_enabled:
     title: Use cluster network
@@ -953,7 +944,7 @@ variables:
     minimum: 0
     title: "Initial cluster size"
     default: 2
-    description: "Number of Compute Instances (Permanent Cluster when autoscaling)."
+    description: "Initial number of compute instances (permanent cluster when autoscaling). A value of 0 removes the Terraform-managed default compute cluster. Use mgmt to scale pools and GPU memory clusters during operation."
 
   hyperthreading:
     type: boolean
@@ -991,7 +982,7 @@ variables:
 
   compute_image_ocid:
     title: "Custom compute image"
-    description: "Custom (imported) image for compute nodes. Supported operating systems are Oracle Linux 8, Oracle Linux 9, Ubuntu 22.04, and Ubuntu 24.04. Oracle Linux 8 is deprecated and will be phased out in a future release."
+    description: "Custom (imported) image for compute nodes. Supported operating systems are Oracle Linux 9, Ubuntu 22.04, Ubuntu 24.04, and Ubuntu 26.04. Oracle Linux 8 is no longer supported."
     type: oci:core:image:id
     required: true
     dependsOn:
@@ -1003,7 +994,7 @@ variables:
 
   compute_image_uri:
     title: "Compute image URI"
-    description: "URI, including an Object Storage pre-authenticated request (PAR), to import an image for compute nodes."
+    description: "URI, including an Object Storage pre-authenticated request (PAR), to import an image for compute nodes. Supported operating systems are Oracle Linux 9, Ubuntu 22.04, and Ubuntu 24.04. Oracle Linux 8 is no longer supported."
     type: string
     pattern: "^(http|https)://.+"
     required: true
@@ -1226,9 +1217,9 @@ variables:
     title: "SLURM version"
     description: "The HPC Stack requires at least SLURM 25+ for topology."
     enum:
-      - "26.05.4-1.oci"
-      - "26.05.0-1.oci"
-    default: "26.05.4-1.oci"
+      - "26.11.0-1.oci"
+      - "26.05.6-1.oci"
+    default: "26.11.0-1.oci"
     visible: ${slurm}
     required: true
 
@@ -1560,9 +1551,9 @@ variables:
         - ${add_nfs}
     required: true
 
-  nfs_source_IP:
+  nfs_source_host:
     type: string
-    title: "NFS server IP"
+    title: "NFS server hostname or IP"
     default: "0.0.0.0"
     required: true
     description: "Server hostname or IP address for the optional existing NFS/FSS."
@@ -2042,38 +2033,58 @@ variables:
     default: 512
     visible:  ${monitoring_node}
 
+  is_gov_cloud:
+    type: boolean
+    title: "Gov Cloud container Function"
+    description: "Mirror the published IAD image into this tenancy's private OCIR repository instead of using a code archive."
+    default: false
+    required: true
+
+  gov_ocir_username:
+    type: string
+    title: "Gov OCIR login"
+    description: "Token owner's full OCIR login: namespace/username or namespace/domain/username. Spaces are not allowed."
+    pattern: "^\\S+$"
+    required: true
+    visible: ${is_gov_cloud}
+
+  gov_ocir_auth_token:
+    type: password
+    title: "Gov OCIR auth token"
+    description: "Create this token beforehand for a user allowed to push to the target repository."
+    required: true
+    visible: ${is_gov_cloud}
+
+  function_shape:
+    type: enum
+    enum:
+      - "GENERIC_X86_ARM"
+      - "GENERIC_X86"
+      - "GENERIC_ARM"
+    title: "Function shape"
+    description: "Shape on which the code-only function runs. Gov Cloud always uses GENERIC_X86."
+    default : "GENERIC_X86_ARM"
+    required: true  
+    visible:
+      not:
+        - ${is_gov_cloud}
+
+  download_function_archive:
+    type: boolean
+    title: "Download function archive"
+    description: "Download the prebuilt function archive instead of building it locally."
+    default: true
+    required: true
+    visible:
+      not:
+        - ${is_gov_cloud}
+
   prechecks:
     type: boolean
     title: "Run function prechecks"
     description: "If checked, will invoke the function for a dry-run to confirm all policies are in place"
     default : true
     required: true
-
-  login_to_ocir_using_default_domain:
-    type: boolean
-    title: "Current User Belongs to Default Identity Domain"
-    description: "Uncheck if current user belongs to non default identity domain. Domain information is used to generate the login user for OCIR."
-    default : true
-    required: true
-    visible:
-      or:
-        - ${is_gov_cloud}
-        - not:
-          - ${use_OCI_generated_container}
-
-  custom_domain_ocid_to_authenticate_to_ocir:
-    type: string
-    title: "OCID of the identity domain the current user belongs to"
-    default : ""
-    description: "OCID of the identity domain the user deploying the stack belongs to. Domain information is used to generate the login user for OCIR."
-    visible:
-      and:
-        - or:
-          - ${is_gov_cloud}
-          - not:
-            - ${use_OCI_generated_container}
-        - not:
-          - ${login_to_ocir_using_default_domain}
 
   create_policies:
     title: "Create Policies"
@@ -2118,11 +2129,7 @@ variables:
     default: ${tenancy_ocid}
     visible:
       and:
-        - or:
-          - ${create_policies}
-          - not:
-            - ${use_OCI_generated_container}
-          - ${is_gov_cloud}
+        - ${create_policies}
         - not:
           - ${use_default_identity_domain}
 
@@ -2136,78 +2143,21 @@ variables:
       compartmentId: identity_domain_compartment_id
     visible:
       and:
-        - or:
-          - ${create_policies}
-          - not:
-            - ${use_OCI_generated_container}
-          - ${is_gov_cloud}
+        - ${create_policies}
         - not:
           - ${use_default_identity_domain}
-
-  is_gov_cloud:
-    type: boolean
-    title: "Gov or Defense cloud region"
-    description: "Please specify if this deployment is occuring in a government or defense cloud region"
-    default : false
-    required: true
-
-  use_OCI_generated_container:
-    type: boolean
-    title: "Point to an existing public OCIR in the region"
-    description: "Commercial regions: keep enabled to pull the published OCI-HPC image from public OCIR (no auth token needed), uncheck to rebuild and push your own image (if unsure, keep checked). Gov/air-gapped regions: Make sure this is unchecked for the stack to mirror the public image into your tenancy using a token."
-    default : true
-    required: true
-
-  use_existing_auth_token:
-    type: boolean
-    title: "Use existing auth token"
-    default : false
-    description: "Use an auth token you already created (OCI limits users to two active tokens). Needed when rebuilding your own image or when mirroring into Gov/air-gapped regions; ignored when simply pulling the public image in commercial regions."
-    required: false
-
-  auth_token:
-    title: "Auth token"
-    type: password
-    default : ""
-    description: "Auth token as a string."
-    required: false
-    visible:
-      and:
-        - ${use_existing_auth_token}
 
   home_region:
     type: oci:identity:region:name
     title: "Home Region"
     default: ${region}
     required: true
-    description: "Home region to generate IAM resources (Auth Token and/or Customer Secret Key)."
+    description: "Home region to generate IAM resources and Customer Secret Key"
     visible:
       or:
         - ${create_bucket}
         - ${create_policies}
-        - ${use_existing_auth_token}
 
-  use_existing_registry:
-    type: boolean
-    title: "Use existing registry"
-    default : "false"
-    description: "Use existing registry to push serverless function."
-    required: true
-    visible:
-      not:
-        - ${use_OCI_generated_container}
-
-  registry_id:
-    type: string
-    title: "OCID of existing registry"
-    default : ""
-    description: "OCID of existing registry."
-    required: true
-    visible:
-      and:
-        - ${use_existing_registry}
-        - not:
-          - ${use_OCI_generated_container}
 
   add_lfs:
     type: boolean

@@ -9,7 +9,7 @@
   ansible.builtin.command: setenforce 0
   when:
     - ansible_facts['selinux'] is defined
-    - ansible_facts['selinux'] != false
+    - ansible_facts['selinux'] is not false
     - ansible_facts['selinux']['status'] == 'enabled'
   become: true
 
